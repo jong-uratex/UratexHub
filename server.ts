@@ -17,11 +17,16 @@ import { generateOpaqueToken, sha256Hex } from './shared/crypto';
 import { NodeSqliteD1Adapter } from './shared/nodeSqliteAdapter';
 import { classifyRequestContext } from './shared/shortenerLogic';
 import {
+  createShortLinkWithProvider,
+  getShortLinkClicksWithSync,
+  YourlsApiError,
+  YourlsConfigError,
+} from './shared/shortLinkService';
+import {
   AccountConflictError,
   addActivity,
   authenticateWithPassword,
   createSession,
-  createShortLink,
   deleteQrPreset,
   deleteSession,
   deleteShortLink,
@@ -31,7 +36,6 @@ import {
   InvalidCredentialsError,
   linkQrPresetShortUrl,
   listQrScans,
-  listShortLinkClicks,
   loadWorkspace,
   recordQrScan,
   recordShortLinkClick,
@@ -276,7 +280,16 @@ async function startServer() {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
-      const result = await createShortLink(db, user.uid, getRequestOrigin(req), req.body || {});
+      const result = await createShortLinkWithProvider(
+        db,
+        user.uid,
+        getRequestOrigin(req),
+        req.body || {},
+        {
+          YOURLS_API_URL: process.env.YOURLS_API_URL,
+          YOURLS_SIGNATURE: process.env.YOURLS_SIGNATURE,
+        }
+      );
       res.status(result.alreadyExisted ? 200 : 201).json(result);
     } catch (err: unknown) {
       if (err instanceof ValidationError) {
@@ -285,6 +298,14 @@ async function startServer() {
       }
       if (err instanceof SlugConflictError) {
         res.status(409).json({ error: err.message, code: 'SLUG_CONFLICT' });
+        return;
+      }
+      if (err instanceof YourlsConfigError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
+      if (err instanceof YourlsApiError) {
+        res.status(err.status).json({ error: err.message });
         return;
       }
       res.status(500).json({
@@ -318,8 +339,16 @@ async function startServer() {
         return;
       }
       const linkId = typeof req.params.id === 'string' ? req.params.id : '';
-      const events = await listShortLinkClicks(db, user.uid, linkId);
-      res.set('Cache-Control', 'no-store').json({ events });
+      const { events, totalClicks } = await getShortLinkClicksWithSync(
+        db,
+        user.uid,
+        linkId,
+        {
+          YOURLS_API_URL: process.env.YOURLS_API_URL,
+          YOURLS_SIGNATURE: process.env.YOURLS_SIGNATURE,
+        }
+      );
+      res.set('Cache-Control', 'no-store').json({ events, totalClicks });
     } catch (err: unknown) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load click events.',

@@ -89,7 +89,7 @@ export interface ShortenedLinkItem {
   originalUrl: string;
   shortUrl: string;
   slug: string;
-  provider: 'native' | 'portable';
+  provider: 'yourls' | 'native' | 'portable';
   clicks: number;
   createdAt: string;
 }

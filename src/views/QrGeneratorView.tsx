@@ -454,7 +454,7 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
     const result = await onCreateShortLink({
       url: targetUrl,
       title: linkTitle.trim() || 'Uratex QR Campaign',
-      provider: 'native',
+      provider: 'yourls',
     });
     return result.link;
   };
@@ -755,7 +755,7 @@ export const QrGeneratorView: React.FC<QrGeneratorViewProps> = ({
                           type="button"
                           onClick={handleMakeTrackableInStudio}
                           disabled={shorteningTrackable || !isSafeHttpUrl(composedPayload)}
-                          title="Create a tracked /s/ short link so scans are logged across real devices and locations"
+                          title="Create a tracked utx.ph short link via YOURLS so scans are logged across devices"
                           className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#dee2e6] dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
                         >
                           {shorteningTrackable ? (

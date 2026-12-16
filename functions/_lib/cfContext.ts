@@ -5,6 +5,8 @@ import { getSessionUser, type AuthUserRecord } from '../../shared/suiteRepositor
 export interface CloudflareEnv {
   DB?: SqlDatabase;
   APP_URL?: string;
+  YOURLS_API_URL?: string;
+  YOURLS_SIGNATURE?: string;
 }
 
 export interface PagesContext<P extends Record<string, string> = Record<string, string>> {

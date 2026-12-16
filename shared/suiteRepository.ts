@@ -28,6 +28,20 @@ import {
   sanitizeShortSlug,
   validateDestinationUrl,
 } from './shortenerLogic';
+import { isYourlsUrl } from './yourlsClient';
+
+function normalizeShortLinkProvider(
+  rawProvider: unknown,
+  shortUrl: unknown,
+  yourlsOrigin = 'https://utx.ph'
+): ShortenedLinkItem['provider'] {
+  if (rawProvider === 'portable') return 'portable';
+  if (rawProvider === 'yourls') return 'yourls';
+  if (typeof shortUrl === 'string' && isYourlsUrl(shortUrl, yourlsOrigin)) {
+    return 'yourls';
+  }
+  return 'native';
+}
 
 export class SlugConflictError extends Error {
   constructor(message: string) {
@@ -567,7 +581,7 @@ export async function loadWorkspace(
     originalUrl: String(row.original_url || ''),
     shortUrl: String(row.short_url || ''),
     slug: String(row.slug || ''),
-    provider: row.provider === 'portable' ? 'portable' : 'native',
+    provider: normalizeShortLinkProvider(row.provider, row.short_url),
     clicks: Number(row.clicks) || 0,
     createdAt: String(row.created_at || new Date().toISOString()),
   }));
@@ -1008,6 +1022,152 @@ export async function createShortLink(
     },
     alreadyExisted: false,
   };
+}
+
+export interface SaveYourlsShortLinkInput {
+  originalUrl: string;
+  shortUrl: string;
+  slug: string;
+  title: string;
+  alreadyExisted: boolean;
+}
+
+export async function saveYourlsShortLink(
+  db: SqlDatabase,
+  userId: string,
+  input: SaveYourlsShortLinkInput
+): Promise<CreateShortLinkResult> {
+  const cleanOriginalUrl = validateDestinationUrl(input.originalUrl) || input.originalUrl;
+  const cleanShortUrl = validateDestinationUrl(input.shortUrl) || input.shortUrl;
+  const cleanSlug = sanitizeShortSlug(input.slug) || input.slug.trim().slice(0, 64) || generateShortSlug(6);
+  const title = deriveLinkTitle(input.title, cleanOriginalUrl);
+
+  const existingOwned = await db
+    .prepare(
+      `SELECT id, title, original_url, short_url, slug, provider, clicks, created_at
+       FROM short_links
+       WHERE user_id = ? AND (short_url = ? OR slug = ? COLLATE NOCASE)
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .bind(userId, cleanShortUrl, cleanSlug)
+    .first<Record<string, unknown>>();
+
+  if (existingOwned) {
+    return {
+      link: {
+        id: String(existingOwned.id),
+        title: String(existingOwned.title),
+        originalUrl: String(existingOwned.original_url),
+        shortUrl: String(existingOwned.short_url),
+        slug: String(existingOwned.slug),
+        provider: 'yourls',
+        clicks: Number(existingOwned.clicks) || 0,
+        createdAt: String(existingOwned.created_at),
+      },
+      alreadyExisted: true,
+    };
+  }
+
+  // Ensure DB slug stays unique even if another workspace user shortened the same YOURLS URL
+  let dbSlug = cleanSlug;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const taken = await db
+      .prepare(`SELECT id FROM short_links WHERE slug = ? COLLATE NOCASE LIMIT 1`)
+      .bind(dbSlug)
+      .first<{ id: string }>();
+    if (!taken) break;
+    dbSlug = `${cleanSlug.slice(0, 48)}-${generateShortSlug(4)}`;
+  }
+
+  const id = makeId('lnk');
+  const now = new Date().toISOString();
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO short_links (id, user_id, title, original_url, short_url, slug, provider, clicks, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'yourls', 0, ?, ?)`
+      )
+      .bind(id, userId, title, cleanOriginalUrl, cleanShortUrl, dbSlug, now, now)
+      .run();
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    // Backwards compatibility with existing D1 tables created with CHECK (provider IN ('native', 'portable'))
+    if (/check constraint/i.test(message)) {
+      await db
+        .prepare(
+          `INSERT INTO short_links (id, user_id, title, original_url, short_url, slug, provider, clicks, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'native', 0, ?, ?)`
+        )
+        .bind(id, userId, title, cleanOriginalUrl, cleanShortUrl, dbSlug, now, now)
+        .run();
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    link: {
+      id,
+      title,
+      originalUrl: cleanOriginalUrl,
+      shortUrl: cleanShortUrl,
+      slug: cleanSlug,
+      provider: 'yourls',
+      clicks: 0,
+      createdAt: now,
+    },
+    alreadyExisted: Boolean(input.alreadyExisted),
+  };
+}
+
+export async function getOwnedShortLink(
+  db: SqlDatabase,
+  userId: string,
+  linkId: string,
+  yourlsOrigin = 'https://utx.ph'
+): Promise<ShortenedLinkItem | null> {
+  const safeId = sanitizeId(linkId, 'lnk');
+  const row = await db
+    .prepare(
+      `SELECT id, title, original_url, short_url, slug, provider, clicks, created_at
+       FROM short_links WHERE id = ? AND user_id = ? LIMIT 1`
+    )
+    .bind(safeId, userId)
+    .first<Record<string, unknown>>();
+
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    title: String(row.title || 'Short Link'),
+    originalUrl: String(row.original_url || ''),
+    shortUrl: String(row.short_url || ''),
+    slug: String(row.slug || ''),
+    provider: normalizeShortLinkProvider(row.provider, row.short_url, yourlsOrigin),
+    clicks: Number(row.clicks) || 0,
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+export async function syncShortLinkClicksCount(
+  db: SqlDatabase,
+  userId: string,
+  linkId: string,
+  clicks: number
+): Promise<void> {
+  const safeId = sanitizeId(linkId, 'lnk');
+  const safeClicks = Math.max(0, Math.floor(clicks));
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE short_links
+       SET clicks = CASE WHEN ? > clicks THEN ? ELSE clicks END,
+           updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    )
+    .bind(safeClicks, safeClicks, now, safeId, userId)
+    .run();
 }
 
 export async function deleteShortLink(

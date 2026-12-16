@@ -74,8 +74,8 @@ const TOOL_CARDS: {
     id: 'shortener',
     title: 'URL Shortener',
     description:
-      'Create self-hosted /s/ short links backed by Cloudflare D1 or portable static links with UTM campaign tagging.',
-    formats: 'Short Link (/s/) · Portable · UTM',
+      'Create official utx.ph short links powered by your YOURLS API or portable static links with UTM campaign tagging.',
+    formats: 'YOURLS (utx.ph) · Portable · UTM',
     actionLabel: 'Open URL Shortener',
     icon: Link2,
     accentBg: 'bg-[#0D6EFD]',

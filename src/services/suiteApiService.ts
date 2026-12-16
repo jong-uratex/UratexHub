@@ -33,7 +33,7 @@ export interface CreateShortLinkPayload {
   url: string;
   title?: string;
   slug?: string;
-  provider?: 'native' | 'portable';
+  provider?: 'yourls' | 'native' | 'portable';
   portableShortUrl?: string;
 }
 
@@ -50,7 +50,7 @@ export class SlugConflictError extends Error {
 }
 
 export class UnauthorizedSessionError extends Error {
-  constructor(message = 'Your session has expired. Please sign in with Google again.') {
+  constructor(message = 'Your session has expired. Please sign in again.') {
     super(message);
     this.name = 'UnauthorizedSessionError';
   }
@@ -263,14 +263,24 @@ export async function recordShortLinkClickEventDoc(
   return res.event;
 }
 
-export async function fetchShortLinkClickEvents(
+export async function fetchShortLinkAnalytics(
   linkId: string
-): Promise<ShortLinkClickEvent[]> {
-  const res = await apiRequest<{ events: ShortLinkClickEvent[] }>(
+): Promise<{ events: ShortLinkClickEvent[]; totalClicks?: number }> {
+  const res = await apiRequest<{ events: ShortLinkClickEvent[]; totalClicks?: number }>(
     `/api/links/${encodeURIComponent(linkId)}/clicks`,
     { method: 'GET' }
   );
-  return res.events || [];
+  return {
+    events: res.events || [],
+    totalClicks: typeof res.totalClicks === 'number' ? res.totalClicks : undefined,
+  };
+}
+
+export async function fetchShortLinkClickEvents(
+  linkId: string
+): Promise<ShortLinkClickEvent[]> {
+  const res = await fetchShortLinkAnalytics(linkId);
+  return res.events;
 }
 
 export async function saveQrPresetDoc(item: SavedQrItem): Promise<SavedQrItem> {

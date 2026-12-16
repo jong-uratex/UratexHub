@@ -34,7 +34,7 @@ const SUITE_TOOLS_PREVIEW = [
   {
     icon: Link2,
     label: 'URL Shortener',
-    detail: 'Self-hosted /s/ short links & UTM builder',
+    detail: 'YOURLS (utx.ph) short links & UTM builder',
   },
   {
     icon: Mail,

@@ -28,3 +28,10 @@ database_name = "uratex-hub-db"
 
 # Unique UUID for your `uratex-hub-db` instance in Cloudflare D1.
 database_id = "e3f4a668-620e-46d7-89f8-416f50a0d7eb"
+
+# ==============================================================================
+# YOURLS URL Shortener Secrets (DO NOT put secrets in this file)
+# Configure in Cloudflare Dashboard -> Workers & Pages -> UratexHub -> Settings -> Environment variables:
+#   - YOURLS_API_URL  (Plaintext): https://utx.ph/yourls-api.php
+#   - YOURLS_SIGNATURE (Encrypt / Secret): your secret signature token from YOURLS Tools
+# ==============================================================================

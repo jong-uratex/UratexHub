@@ -1,5 +1,6 @@
 import type { ClickDeviceType } from '../../../../src/types/suite';
-import { listShortLinkClicks, recordShortLinkClick } from '../../../../shared/suiteRepository';
+import { getShortLinkClicksWithSync } from '../../../../shared/shortLinkService';
+import { recordShortLinkClick } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
   jsonResponse,
@@ -14,8 +15,16 @@ export const onRequestGet = async (context: PagesContext<{ id: string }>): Promi
     const user = await authenticateRequest(context.request, db);
     if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
 
-    const events = await listShortLinkClicks(db, user.uid, context.params.id || '');
-    return jsonResponse({ events });
+    const { events, totalClicks } = await getShortLinkClicksWithSync(
+      db,
+      user.uid,
+      context.params.id || '',
+      {
+        YOURLS_API_URL: context.env.YOURLS_API_URL,
+        YOURLS_SIGNATURE: context.env.YOURLS_SIGNATURE,
+      }
+    );
+    return jsonResponse({ events, totalClicks });
   } catch (err: unknown) {
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Failed to load click events.' },

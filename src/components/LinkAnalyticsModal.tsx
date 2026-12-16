@@ -254,7 +254,13 @@ export const LinkAnalyticsModal: React.FC<LinkAnalyticsModalProps> = ({
                 {link.shortUrl}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{link.provider === 'native' ? 'Short Link (/s/)' : 'Portable Link'}</span>
+              <span>
+                {link.provider === 'yourls'
+                  ? 'YOURLS (utx.ph)'
+                  : link.provider === 'native'
+                  ? 'Short Link (/s/)'
+                  : 'Portable Link'}
+              </span>
               <span aria-hidden="true">·</span>
               <span>Created {formatShortDate(link.createdAt)}</span>
             </div>
@@ -324,7 +330,11 @@ export const LinkAnalyticsModal: React.FC<LinkAnalyticsModalProps> = ({
               {displayTotalClicks}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              {link.provider === 'native' ? 'Live /s/ redirect counter' : 'Tracked short link clicks'}
+              {link.provider === 'yourls'
+                ? 'Live utx.ph click counter'
+                : link.provider === 'native'
+                ? 'Live /s/ redirect counter'
+                : 'Tracked short link clicks'}
             </div>
           </div>
 

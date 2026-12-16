@@ -49,7 +49,7 @@ import {
   deleteQrPresetDoc,
   deleteShortLinkDoc,
   fetchQrScanEvents,
-  fetchShortLinkClickEvents,
+  fetchShortLinkAnalytics,
   incrementMetricDoc,
   linkQrPresetShortUrlDoc,
   loadUserSuiteWorkspace,
@@ -325,7 +325,17 @@ function SuiteAppContent() {
 
   const handleFetchLinkAnalytics = async (linkId: string): Promise<ShortLinkClickEvent[]> => {
     if (!user) return [];
-    return fetchShortLinkClickEvents(linkId);
+    const { events, totalClicks } = await fetchShortLinkAnalytics(linkId);
+    if (typeof totalClicks === 'number') {
+      setShortLinks((prev) =>
+        prev.map((item) =>
+          item.id === linkId && totalClicks > item.clicks
+            ? { ...item, clicks: totalClicks }
+            : item
+        )
+      );
+    }
+    return events;
   };
 
   const handleFetchQrScans = async (presetId: string): Promise<QrScanEvent[]> => {

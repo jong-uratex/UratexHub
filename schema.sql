@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS short_links (
   original_url TEXT NOT NULL,
   short_url TEXT NOT NULL,
   slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  provider TEXT NOT NULL DEFAULT 'native' CHECK (provider IN ('native', 'portable')),
+  provider TEXT NOT NULL DEFAULT 'yourls' CHECK (provider IN ('yourls', 'native', 'portable')),
   clicks INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

@@ -53,7 +53,7 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
   const [title, setTitle] = useState(initialTitle || '');
   const [destinationUrl, setDestinationUrl] = useState(initialUrl || '');
   const [customSlug, setCustomSlug] = useState('');
-  const [provider, setProvider] = useState<'native' | 'portable'>('native');
+  const [provider, setProvider] = useState<'yourls' | 'portable'>('yourls');
 
   useEffect(() => {
     if (initialUrl) {
@@ -61,11 +61,6 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
       if (initialTitle) setTitle(initialTitle);
     }
   }, [initialUrl, initialTitle]);
-
-  const currentHost = useMemo(() => {
-    if (typeof window === 'undefined') return 'uratexhub.pages.dev';
-    return window.location.host || 'uratexhub.pages.dev';
-  }, []);
 
   // UTM Builder
   const [showUtm, setShowUtm] = useState(false);
@@ -80,7 +75,7 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
 
   // Table filter & Analytics Modal
   const [searchQuery, setSearchQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<'all' | 'native' | 'portable'>('all');
+  const [providerFilter, setProviderFilter] = useState<'all' | 'yourls' | 'portable'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [analyticsLinkId, setAnalyticsLinkId] = useState<string | null>(null);
 
@@ -213,7 +208,7 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
             URL Shortener
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Create original Uratex short links ({currentHost}/s/...) backed by Cloudflare D1 or portable static links, with UTM campaign tagging.
+            Create official Uratex short links powered by your YOURLS API (utx.ph) or portable static links, with UTM campaign tagging.
           </p>
         </div>
 
@@ -238,14 +233,14 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
             <button
               type="button"
-              onClick={() => setProvider('native')}
+              onClick={() => setProvider('yourls')}
               className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                provider === 'native'
+                provider === 'yourls'
                   ? 'bg-white dark:bg-slate-700 text-[#0054A6] dark:text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300'
               }`}
             >
-              Short Link (/s/...)
+              YOURLS (utx.ph)
             </button>
             <button
               type="button"
@@ -292,8 +287,8 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
 
             <div className="lg:col-span-3">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                {provider === 'native'
-                  ? `Custom Slug (${currentHost}/s/...)`
+                {provider === 'yourls'
+                  ? 'Custom Slug (utx.ph/...)'
                   : 'Reference Tag (Optional)'}
               </label>
               <input
@@ -368,8 +363,8 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {provider === 'native'
-                ? `Generates a tracked /s/ redirect stored in Cloudflare D1 with real click & region telemetry.`
+              {provider === 'yourls'
+                ? 'Generates an official utx.ph short link via your YOURLS API and saves it to your workspace.'
                 : 'Portable Links encode the destination directly in the URL so redirects work statically without a database lookup.'}
             </p>
             <button
@@ -444,7 +439,7 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
-              {(['all', 'native', 'portable'] as const).map((mode) => (
+              {(['all', 'yourls', 'portable'] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -455,7 +450,7 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {mode === 'all' ? 'All' : mode === 'native' ? 'Short Link' : 'Portable'}
+                  {mode === 'all' ? 'All' : mode === 'yourls' ? 'utx.ph' : 'Portable'}
                 </button>
               ))}
             </div>
@@ -497,7 +492,12 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
                       <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         <div>{item.title}</div>
                         <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                          {item.provider === 'native' ? 'Short Link' : 'Portable'} · {item.slug}
+                          {item.provider === 'yourls'
+                            ? 'YOURLS (utx.ph)'
+                            : item.provider === 'native'
+                            ? 'Short Link (/s/)'
+                            : 'Portable'}{' '}
+                          · {item.slug}
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono text-[#0054A6] dark:text-blue-400 max-w-[220px] truncate">
