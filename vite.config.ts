@@ -1,3 +1,7 @@
+// ==============================================================================
+// UratexHub — Vite Build & Dev Server Configuration
+// Builds the React SPA into `/dist` for Cloudflare Pages (`pages_build_output_dir`).
+// ==============================================================================
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
@@ -7,8 +11,8 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [
-      react(),
-      tailwindcss(),
+      react(),       // Compiles React JSX/TSX components
+      tailwindcss(), // Processes Tailwind CSS v4 utility styles
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -30,6 +34,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
+        // Allows importing from project root using `@/...`
         '@': path.resolve(__dirname, '.'),
       },
     },

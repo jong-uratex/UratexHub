@@ -1,8 +1,13 @@
 -- ============================================================================
 -- UratexHub — Cloudflare D1 (SQLite) Database Schema
 -- Compatible with Cloudflare D1 (`wrangler d1 execute`) and local SQLite.
+--
+-- How to apply on Cloudflare D1:
+--   npx wrangler d1 execute uratex-hub-db --remote --file=schema.sql
+-- Or paste this entire file into Cloudflare Dashboard -> D1 -> uratex-hub-db -> Console.
 -- ============================================================================
 
+-- 1. Authentication & Sessions (PBKDF2 password hashes + Bearer session tokens)
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -29,6 +34,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at);
 
+-- 2. Employee Digital Business Card Profiles & Public `/#/card/<slug>` Pages
 CREATE TABLE IF NOT EXISTS employee_profiles (
   user_id TEXT PRIMARY KEY,
   full_name TEXT NOT NULL DEFAULT '',
@@ -61,6 +67,7 @@ CREATE TABLE IF NOT EXISTS employee_profiles (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_profiles_card_slug
   ON employee_profiles (card_slug COLLATE NOCASE);
 
+-- 3. Saved Email Signature Generator Profiles
 CREATE TABLE IF NOT EXISTS signature_profiles (
   user_id TEXT PRIMARY KEY,
   full_name TEXT NOT NULL DEFAULT '',
@@ -74,6 +81,7 @@ CREATE TABLE IF NOT EXISTS signature_profiles (
   FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 );
 
+-- 4. Original Self-Hosted URL Shortener (`/s/<slug>`) & Click Geo/Device Analytics
 CREATE TABLE IF NOT EXISTS short_links (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
@@ -113,6 +121,7 @@ CREATE TABLE IF NOT EXISTS short_link_clicks (
 CREATE INDEX IF NOT EXISTS idx_short_link_clicks_link_time
   ON short_link_clicks (link_id, clicked_at DESC);
 
+-- 5. Saved Branded QR Presets & Scan Telemetry
 CREATE TABLE IF NOT EXISTS qr_presets (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
@@ -158,6 +167,7 @@ CREATE TABLE IF NOT EXISTS qr_scan_events (
 CREATE INDEX IF NOT EXISTS idx_qr_scan_events_preset_time
   ON qr_scan_events (preset_id, scanned_at DESC);
 
+-- 6. Per-User Productivity Counters & Workspace Activity Feed
 CREATE TABLE IF NOT EXISTS suite_metrics (
   user_id TEXT PRIMARY KEY,
   qr_generated INTEGER NOT NULL DEFAULT 0,
