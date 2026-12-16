@@ -1,0 +1,33 @@
+import type { SavedQrItem } from '../../../src/types/suite';
+import { saveQrPreset } from '../../../shared/suiteRepository';
+import {
+  authenticateRequest,
+  jsonResponse,
+  parseJsonBody,
+  requireDb,
+  type PagesContext,
+} from '../../_lib/cfContext';
+
+export const onRequestPost = async (context: PagesContext): Promise<Response> => {
+  try {
+    const db = requireDb(context.env);
+    const user = await authenticateRequest(context.request, db);
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+    const body = await parseJsonBody<SavedQrItem>(context.request);
+    if (!body || typeof body !== 'object') {
+      return jsonResponse({ error: 'Invalid QR preset payload.' }, 400);
+    }
+
+    const preset = await saveQrPreset(db, user.uid, body);
+    return jsonResponse({ preset }, 201);
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'INVALID_JSON') {
+      return jsonResponse({ error: 'Invalid JSON payload.' }, 400);
+    }
+    return jsonResponse(
+      { error: err instanceof Error ? err.message : 'Failed to save QR preset.' },
+      500
+    );
+  }
+};

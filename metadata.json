@@ -1,0 +1,10 @@
+{
+  "name": "UratexHub",
+  "description": "An AdminLTE-styled employee productivity suite for Uratex featuring a QR Code Generator, URL Shortener, Email Signature Generator, and Uratex Logo Downloader.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
