@@ -14,11 +14,12 @@ import type {
   SuiteMetrics,
 } from './src/types/suite';
 import { generateOpaqueToken, sha256Hex } from './shared/crypto';
-import { GoogleAuthError, verifyGoogleAccessToken } from './shared/googleAuth';
 import { NodeSqliteD1Adapter } from './shared/nodeSqliteAdapter';
 import { classifyRequestContext } from './shared/shortenerLogic';
 import {
+  AccountConflictError,
   addActivity,
+  authenticateWithPassword,
   createSession,
   createShortLink,
   deleteQrPreset,
@@ -27,18 +28,19 @@ import {
   getPublicCardBySlug,
   getSessionUser,
   incrementMetric,
+  InvalidCredentialsError,
   linkQrPresetShortUrl,
   listQrScans,
   listShortLinkClicks,
   loadWorkspace,
   recordQrScan,
   recordShortLinkClick,
+  registerUserWithPassword,
   resolveAndTrackShortSlug,
   saveEmployeeProfile,
   saveQrPreset,
   saveSignatureProfile,
   SlugConflictError,
-  upsertUser,
   ValidationError,
   type AuthUserRecord,
 } from './shared/suiteRepository';
@@ -104,17 +106,6 @@ function getRequestOrigin(req: Request): string {
   return `http://localhost:${Number(process.env.PORT) || 3000}`;
 }
 
-function getConfiguredGoogleClientId(): string {
-  const raw =
-    process.env.GOOGLE_CLIENT_ID?.trim() ||
-    process.env.VITE_GOOGLE_CLIENT_ID?.trim() ||
-    '';
-  if (!raw || raw.includes('YOUR_GOOGLE_OAUTH_CLIENT_ID')) {
-    return '';
-  }
-  return raw;
-}
-
 async function startServer() {
   const schemaPath = path.resolve(__dirname, 'schema.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
@@ -133,38 +124,48 @@ async function startServer() {
     });
   });
 
-  app.get('/api/auth/config', (_req: Request, res: Response) => {
-    res.set('Cache-Control', 'no-store').json({
-      googleClientId: getConfiguredGoogleClientId(),
-    });
-  });
-
-  app.post('/api/auth/google', async (req: Request, res: Response) => {
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
     try {
-      const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken : '';
-      if (!accessToken.trim()) {
-        res.status(400).json({ error: 'Missing Google accessToken.' });
+      const user = await registerUserWithPassword(db, req.body || {});
+      const sessionToken = generateOpaqueToken(32);
+      const tokenHash = await sha256Hex(sessionToken);
+      await createSession(db, user.uid, tokenHash, 7);
+
+      res.status(201).set('Cache-Control', 'no-store').json({ sessionToken, user });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
         return;
       }
+      if (err instanceof AccountConflictError) {
+        res.status(409).json({ error: err.message, field: err.field });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to register account.',
+      });
+    }
+  });
 
-      const verifiedUser = await verifyGoogleAccessToken(
-        accessToken,
-        getConfiguredGoogleClientId()
-      );
-      const user = await upsertUser(db, verifiedUser);
-
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateWithPassword(db, req.body || {});
       const sessionToken = generateOpaqueToken(32);
       const tokenHash = await sha256Hex(sessionToken);
       await createSession(db, user.uid, tokenHash, 7);
 
       res.set('Cache-Control', 'no-store').json({ sessionToken, user });
     } catch (err: unknown) {
-      if (err instanceof GoogleAuthError) {
-        res.status(err.status).json({ error: err.message });
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof InvalidCredentialsError) {
+        res.status(401).json({ error: err.message });
         return;
       }
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Google authentication failed.',
+        error: err instanceof Error ? err.message : 'Unable to sign in.',
       });
     }
   });

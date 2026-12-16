@@ -356,7 +356,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
           <div className="flex items-center gap-3">
             <span>UratexHub Employee Productivity Platform</span>
             <span aria-hidden="true">·</span>
-            <span>Google SSO Enabled</span>
+            <span>Cloudflare D1 Synced</span>
           </div>
         </footer>
       </div>

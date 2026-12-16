@@ -190,7 +190,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
           <span>6 Workspace Utilities</span>
           <span aria-hidden="true">·</span>
-          <span>Google Account Sync</span>
+          <span>Cloudflare D1 Sync</span>
         </div>
       </div>
 

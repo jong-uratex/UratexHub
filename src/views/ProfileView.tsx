@@ -14,7 +14,6 @@ import { sanitizeCardSlug } from '../utils/vcard';
 
 interface ProfileViewProps {
   profile: EmployeeProfile;
-  googlePhotoUrl: string | null;
   onSaveProfile: (next: EmployeeProfile, previousSlug?: string) => Promise<EmployeeProfile>;
 }
 
@@ -53,7 +52,6 @@ async function compressAvatarFile(file: File): Promise<string> {
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
-  googlePhotoUrl,
   onSaveProfile,
 }) => {
   const [form, setForm] = useState<EmployeeProfile>(profile);
@@ -230,15 +228,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <Upload className="w-3.5 h-3.5" />
                   <span>Upload Photo</span>
                 </button>
-                {googlePhotoUrl && form.avatarUrl !== googlePhotoUrl && (
-                  <button
-                    type="button"
-                    onClick={() => updateField('avatarUrl', googlePhotoUrl)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#dee2e6] dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 transition-colors"
-                  >
-                    <span>Use Google Photo</span>
-                  </button>
-                )}
                 {form.avatarUrl && (
                   <button
                     type="button"

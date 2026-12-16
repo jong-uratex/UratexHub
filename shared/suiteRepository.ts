@@ -14,6 +14,11 @@ import type {
   SignatureProfile,
   SuiteMetrics,
 } from '../src/types/suite';
+import {
+  hashPassword,
+  verifyDummyPassword,
+  verifyPasswordHash,
+} from './crypto';
 import type { SqlDatabase } from './sqlTypes';
 import {
   buildShortUrl,
@@ -38,8 +43,25 @@ export class ValidationError extends Error {
   }
 }
 
+export class AccountConflictError extends Error {
+  field: 'username' | 'email';
+  constructor(field: 'username' | 'email', message: string) {
+    super(message);
+    this.name = 'AccountConflictError';
+    this.field = field;
+  }
+}
+
+export class InvalidCredentialsError extends Error {
+  constructor(message = 'Invalid username/email or password.') {
+    super(message);
+    this.name = 'InvalidCredentialsError';
+  }
+}
+
 export interface AuthUserRecord {
   uid: string;
+  username: string;
   email: string;
   displayName: string;
   photoURL: string;
@@ -196,30 +218,144 @@ function normalizeOs(raw: unknown): QrOsType {
   return 'Other';
 }
 
-export async function upsertUser(db: SqlDatabase, user: AuthUserRecord): Promise<AuthUserRecord> {
-  const uid = sanitizeId(user.uid, 'usr');
-  const email = (user.email || `${uid}@uratex.local`).trim().slice(0, 254);
-  const displayName = (user.displayName || email.split('@')[0] || 'Uratex Employee')
-    .trim()
-    .slice(0, 120);
-  const photoURL = (user.photoURL || '').trim().slice(0, 512);
+const USERNAME_REGEX = /^[a-z0-9._-]{3,32}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export interface RegisterUserInput {
+  username?: unknown;
+  email?: unknown;
+  password?: unknown;
+  displayName?: unknown;
+}
+
+export interface LoginUserInput {
+  identifier?: unknown;
+  username?: unknown;
+  email?: unknown;
+  password?: unknown;
+}
+
+export async function registerUserWithPassword(
+  db: SqlDatabase,
+  input: RegisterUserInput
+): Promise<AuthUserRecord> {
+  const usernameRaw = typeof input.username === 'string' ? input.username.trim().toLowerCase() : '';
+  if (!USERNAME_REGEX.test(usernameRaw)) {
+    throw new ValidationError(
+      'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.'
+    );
+  }
+
+  const emailRaw = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+  if (!emailRaw || emailRaw.length > 254 || !EMAIL_REGEX.test(emailRaw)) {
+    throw new ValidationError('Enter a valid email address.');
+  }
+
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (password.length < 8 || password.length > 128) {
+    throw new ValidationError('Password must be between 8 and 128 characters.');
+  }
+
+  const displayNameRaw = typeof input.displayName === 'string' ? input.displayName.trim() : '';
+  const displayName = (displayNameRaw || usernameRaw).slice(0, 120);
+
+  const existingUsername = await db
+    .prepare(`SELECT id FROM users WHERE username = ? COLLATE NOCASE LIMIT 1`)
+    .bind(usernameRaw)
+    .first<{ id: string }>();
+  if (existingUsername) {
+    throw new AccountConflictError('username', 'That username is already taken.');
+  }
+
+  const existingEmail = await db
+    .prepare(`SELECT id FROM users WHERE email = ? COLLATE NOCASE LIMIT 1`)
+    .bind(emailRaw)
+    .first<{ id: string }>();
+  if (existingEmail) {
+    throw new AccountConflictError('email', 'An account with this email address already exists.');
+  }
+
+  const uid = makeId('usr');
+  const passwordHash = await hashPassword(password);
   const now = new Date().toISOString();
 
   await db
     .prepare(
-      `INSERT INTO users (id, email, display_name, photo_url, created_at, updated_at, last_login_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         email = excluded.email,
-         display_name = excluded.display_name,
-         photo_url = CASE WHEN excluded.photo_url != '' THEN excluded.photo_url ELSE users.photo_url END,
-         updated_at = excluded.updated_at,
-         last_login_at = excluded.last_login_at`
+      `INSERT INTO users (id, username, email, password_hash, display_name, photo_url, created_at, updated_at, last_login_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`
     )
-    .bind(uid, email, displayName, photoURL, now, now, now)
+    .bind(uid, usernameRaw, emailRaw, passwordHash, displayName, now, now, now)
     .run();
 
-  return { uid, email, displayName, photoURL };
+  return {
+    uid,
+    username: usernameRaw,
+    email: emailRaw,
+    displayName,
+    photoURL: '',
+  };
+}
+
+export async function authenticateWithPassword(
+  db: SqlDatabase,
+  input: LoginUserInput
+): Promise<AuthUserRecord> {
+  const rawIdentifier =
+    typeof input.identifier === 'string'
+      ? input.identifier
+      : typeof input.username === 'string'
+      ? input.username
+      : typeof input.email === 'string'
+      ? input.email
+      : '';
+  const identifier = rawIdentifier.trim().toLowerCase();
+  const password = typeof input.password === 'string' ? input.password : '';
+
+  if (!identifier || identifier.length > 254 || !password || password.length > 128) {
+    throw new ValidationError('Enter your username or email and password.');
+  }
+
+  const row = await db
+    .prepare(
+      `SELECT id AS uid, username, email, password_hash AS passwordHash,
+              display_name AS displayName, photo_url AS photoURL
+       FROM users
+       WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
+       LIMIT 1`
+    )
+    .bind(identifier, identifier)
+    .first<{
+      uid: string;
+      username: string;
+      email: string;
+      passwordHash: string;
+      displayName: string;
+      photoURL: string;
+    }>();
+
+  if (!row || !row.passwordHash) {
+    await verifyDummyPassword(password);
+    throw new InvalidCredentialsError();
+  }
+
+  const valid = await verifyPasswordHash(password, String(row.passwordHash));
+  if (!valid) {
+    throw new InvalidCredentialsError();
+  }
+
+  const now = new Date().toISOString();
+  await db
+    .prepare(`UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?`)
+    .bind(now, now, row.uid)
+    .run();
+
+  return {
+    uid: String(row.uid),
+    username: String(row.username),
+    email: String(row.email),
+    displayName: String(row.displayName || row.username || ''),
+    photoURL: String(row.photoURL || ''),
+  };
 }
 
 export async function createSession(
@@ -253,18 +389,26 @@ export async function getSessionUser(
   const now = new Date().toISOString();
   const row = await db
     .prepare(
-      `SELECT u.id AS uid, u.email AS email, u.display_name AS displayName, u.photo_url AS photoURL
+      `SELECT u.id AS uid, u.username AS username, u.email AS email,
+              u.display_name AS displayName, u.photo_url AS photoURL
        FROM sessions s
        INNER JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ?
        LIMIT 1`
     )
     .bind(tokenHash, now)
-    .first<{ uid: string; email: string; displayName: string; photoURL: string }>();
+    .first<{
+      uid: string;
+      username: string;
+      email: string;
+      displayName: string;
+      photoURL: string;
+    }>();
 
   if (!row) return null;
   return {
     uid: String(row.uid),
+    username: String(row.username || ''),
     email: String(row.email),
     displayName: String(row.displayName || ''),
     photoURL: String(row.photoURL || ''),

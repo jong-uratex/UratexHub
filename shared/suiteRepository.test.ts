@@ -3,11 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { generateOpaqueToken, sha256Hex } from './crypto.ts';
+import {
+  generateOpaqueToken,
+  hashPassword,
+  sha256Hex,
+  verifyPasswordHash,
+} from './crypto.ts';
 import { NodeSqliteD1Adapter } from './nodeSqliteAdapter.ts';
 import { classifyRequestContext } from './shortenerLogic.ts';
 import {
+  AccountConflictError,
   addActivity,
+  authenticateWithPassword,
   createSession,
   createShortLink,
   deleteQrPreset,
@@ -16,17 +23,18 @@ import {
   getPublicCardBySlug,
   getSessionUser,
   incrementMetric,
+  InvalidCredentialsError,
   linkQrPresetShortUrl,
   listQrScans,
   listShortLinkClicks,
   loadWorkspace,
   recordQrScan,
+  registerUserWithPassword,
   resolveAndTrackShortSlug,
   saveEmployeeProfile,
   saveQrPreset,
   saveSignatureProfile,
   SlugConflictError,
-  upsertUser,
   ValidationError,
 } from './suiteRepository.ts';
 
@@ -38,15 +46,72 @@ function createTestDb(): NodeSqliteD1Adapter {
   return new NodeSqliteD1Adapter(':memory:', schemaSql);
 }
 
-test('auth sessions, workspace bootstrap, profiles, and public business card lookup', async () => {
+test('PBKDF2 password hashing verifies correct passwords and rejects wrong passwords', async () => {
+  const hash = await hashPassword('Uratex!2026');
+  assert.ok(hash.startsWith('pbkdf2$100000$'));
+  assert.equal(await verifyPasswordHash('Uratex!2026', hash), true);
+  assert.equal(await verifyPasswordHash('wrong-password', hash), false);
+  assert.equal(await verifyPasswordHash('Uratex!2026', 'invalid-format'), false);
+});
+
+test('username/email registration, password login, duplicate rejection, and session lifecycle', async () => {
   const db = createTestDb();
   try {
-    const userA = await upsertUser(db, {
-      uid: 'google-1001',
-      email: 'maria.santos@uratex.com.ph',
+    const userA = await registerUserWithPassword(db, {
+      username: 'Maria.Santos',
+      email: 'Maria.Santos@uratex.com.ph',
       displayName: 'Maria Santos',
-      photoURL: 'https://example.com/maria.jpg',
+      password: 'SecurePassword!2026',
     });
+    assert.equal(userA.username, 'maria.santos');
+    assert.equal(userA.email, 'maria.santos@uratex.com.ph');
+    assert.equal(userA.displayName, 'Maria Santos');
+
+    // Duplicate username rejected
+    await assert.rejects(
+      () =>
+        registerUserWithPassword(db, {
+          username: 'maria.santos',
+          email: 'other@uratex.com.ph',
+          password: 'SecurePassword!2026',
+        }),
+      AccountConflictError
+    );
+
+    // Duplicate email rejected
+    await assert.rejects(
+      () =>
+        registerUserWithPassword(db, {
+          username: 'maria2',
+          email: 'MARIA.SANTOS@uratex.com.ph',
+          password: 'SecurePassword!2026',
+        }),
+      AccountConflictError
+    );
+
+    // Authenticate by username
+    const byUsername = await authenticateWithPassword(db, {
+      identifier: 'MARIA.SANTOS',
+      password: 'SecurePassword!2026',
+    });
+    assert.equal(byUsername.uid, userA.uid);
+
+    // Authenticate by email
+    const byEmail = await authenticateWithPassword(db, {
+      identifier: 'maria.santos@uratex.com.ph',
+      password: 'SecurePassword!2026',
+    });
+    assert.equal(byEmail.uid, userA.uid);
+
+    // Rejects wrong password
+    await assert.rejects(
+      () =>
+        authenticateWithPassword(db, {
+          identifier: 'maria.santos',
+          password: 'WrongPassword123',
+        }),
+      InvalidCredentialsError
+    );
 
     const token = generateOpaqueToken(32);
     const tokenHash = await sha256Hex(token);
@@ -75,11 +140,11 @@ test('auth sessions, workspace bootstrap, profiles, and public business card loo
     assert.equal(publicCard.jobTitle, 'Brand Specialist');
 
     // Second user cannot claim the same card slug
-    const userB = await upsertUser(db, {
-      uid: 'google-1002',
+    const userB = await registerUserWithPassword(db, {
+      username: 'juan.reyes',
       email: 'juan.reyes@uratex.com.ph',
       displayName: 'Juan Reyes',
-      photoURL: '',
+      password: 'AnotherPassword!2026',
     });
     await assert.rejects(
       () =>
@@ -102,17 +167,17 @@ test('auth sessions, workspace bootstrap, profiles, and public business card loo
 test('original /s/:slug URL shortener creation, collision prevention, redirect click tracking, and deletion', async () => {
   const db = createTestDb();
   try {
-    const userA = await upsertUser(db, {
-      uid: 'google-2001',
+    const userA = await registerUserWithPassword(db, {
+      username: 'promoteam',
       email: 'promo@uratex.com.ph',
       displayName: 'Promo Team',
-      photoURL: '',
+      password: 'PromoPassword!2026',
     });
-    const userB = await upsertUser(db, {
-      uid: 'google-2002',
+    const userB = await registerUserWithPassword(db, {
+      username: 'salesteam',
       email: 'sales@uratex.com.ph',
       displayName: 'Sales Team',
-      photoURL: '',
+      password: 'SalesPassword!2026',
     });
 
     // Rejects unsafe URLs
@@ -157,7 +222,10 @@ test('original /s/:slug URL shortener creation, collision prevention, redirect c
       classifyRequestContext((n) => headers.get(n.toLowerCase()))
     );
     assert.ok(resolved);
-    assert.equal(resolved.destinationUrl, 'https://www.uratex.com.ph/pages/sleep-fair?utm_source=showroom');
+    assert.equal(
+      resolved.destinationUrl,
+      'https://www.uratex.com.ph/pages/sleep-fair?utm_source=showroom'
+    );
 
     const clicks = await listShortLinkClicks(db, userA.uid, created.link.id);
     assert.equal(clicks.length, 1);
@@ -183,11 +251,11 @@ test('original /s/:slug URL shortener creation, collision prevention, redirect c
 test('QR presets, scans, signatures, metrics, and activity logs persist in SQLite/D1', async () => {
   const db = createTestDb();
   try {
-    const user = await upsertUser(db, {
-      uid: 'google-3001',
+    const user = await registerUserWithPassword(db, {
+      username: 'marketing',
       email: 'marketing@uratex.com.ph',
       displayName: 'Marketing Team',
-      photoURL: '',
+      password: 'MarketingPassword!2026',
     });
 
     const sig = await saveSignatureProfile(db, user.uid, {

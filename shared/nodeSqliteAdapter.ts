@@ -83,6 +83,24 @@ export class NodeSqliteD1Adapter implements SqlDatabase {
       this.rawDb.exec('PRAGMA journal_mode = WAL;');
     }
     if (schemaSql) {
+      const cols = this.rawDb.prepare(`PRAGMA table_info(users)`).all() as Array<{ name?: string }>;
+      if (cols.length > 0 && !cols.some((c) => c.name === 'password_hash')) {
+        // Recreate local pre-password-auth tables cleanly
+        this.rawDb.exec('PRAGMA foreign_keys = OFF;');
+        this.rawDb.exec(`
+          DROP TABLE IF EXISTS activity_logs;
+          DROP TABLE IF EXISTS suite_metrics;
+          DROP TABLE IF EXISTS qr_scan_events;
+          DROP TABLE IF EXISTS qr_presets;
+          DROP TABLE IF EXISTS short_link_clicks;
+          DROP TABLE IF EXISTS short_links;
+          DROP TABLE IF EXISTS signature_profiles;
+          DROP TABLE IF EXISTS employee_profiles;
+          DROP TABLE IF EXISTS sessions;
+          DROP TABLE IF EXISTS users;
+        `);
+        this.rawDb.exec('PRAGMA foreign_keys = ON;');
+      }
       this.rawDb.exec(schemaSql);
     }
   }

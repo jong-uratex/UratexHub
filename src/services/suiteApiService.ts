@@ -14,6 +14,7 @@ import type {
 
 export interface AuthUser {
   uid: string;
+  username: string;
   email: string;
   displayName: string;
   photoURL: string;
@@ -136,20 +137,35 @@ async function apiRequest<T>(
   return data as unknown as T;
 }
 
-export async function fetchAuthConfig(): Promise<{ googleClientId: string }> {
-  return apiRequest<{ googleClientId: string }>('/api/auth/config', {
-    method: 'GET',
+export interface LoginPayload {
+  identifier: string;
+  password: string;
+}
+
+export interface RegisterPayload {
+  username: string;
+  email: string;
+  password: string;
+  displayName?: string;
+}
+
+export async function loginWithPassword(
+  payload: LoginPayload
+): Promise<{ sessionToken: string; user: AuthUser }> {
+  return apiRequest<{ sessionToken: string; user: AuthUser }>('/api/auth/login', {
+    method: 'POST',
     requireAuth: false,
+    body: JSON.stringify(payload),
   });
 }
 
-export async function exchangeGoogleToken(
-  accessToken: string
+export async function registerAccount(
+  payload: RegisterPayload
 ): Promise<{ sessionToken: string; user: AuthUser }> {
-  return apiRequest<{ sessionToken: string; user: AuthUser }>('/api/auth/google', {
+  return apiRequest<{ sessionToken: string; user: AuthUser }>('/api/auth/register', {
     method: 'POST',
     requireAuth: false,
-    body: JSON.stringify({ accessToken }),
+    body: JSON.stringify(payload),
   });
 }
 

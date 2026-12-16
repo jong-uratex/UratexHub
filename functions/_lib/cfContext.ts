@@ -4,8 +4,6 @@ import { getSessionUser, type AuthUserRecord } from '../../shared/suiteRepositor
 
 export interface CloudflareEnv {
   DB?: SqlDatabase;
-  GOOGLE_CLIENT_ID?: string;
-  VITE_GOOGLE_CLIENT_ID?: string;
   APP_URL?: string;
 }
 

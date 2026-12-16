@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, ArrowLeft, Loader2 } from 'lucide-react';
 import { AdminLayout } from './components/AdminLayout';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { GoogleLoginGate } from './components/GoogleLoginGate';
+import { AuthGate } from './components/AuthGate';
 import { UratexBrandMark } from './components/UratexBrandMark';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { OverviewView } from './views/OverviewView';
@@ -97,12 +97,12 @@ const EMPTY_EMPLOYEE_PROFILE: EmployeeProfile = {
 function SuiteAppContent() {
   const {
     user,
-    authReady,
     signingIn,
     authError,
-    googleClientConfigured,
-    signInWithGoogle,
+    signInWithPassword,
+    registerWithPassword,
     signOut,
+    clearAuthError,
   } = useAuth();
 
   const [activeTool, setActiveTool] = useState<ToolId>('overview');
@@ -158,8 +158,15 @@ function SuiteAppContent() {
 
   useEffect(() => {
     if (publicCardSlug || portableRedirectTarget) return;
-    if (!authReady || !user) {
+    if (!user) {
       setWorkspaceReady(false);
+      setActiveTool('overview');
+      setMetrics(EMPTY_METRICS);
+      setQrHistory([]);
+      setShortLinks([]);
+      setSignatureProfile(DEFAULT_SIGNATURE_PROFILE);
+      setEmployeeProfile(EMPTY_EMPLOYEE_PROFILE);
+      setActivity([]);
       return;
     }
 
@@ -185,7 +192,7 @@ function SuiteAppContent() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, publicCardSlug, portableRedirectTarget]);
+  }, [user, publicCardSlug, portableRedirectTarget]);
 
   if (fatalError) {
     throw fatalError;
@@ -432,25 +439,14 @@ function SuiteAppContent() {
     );
   }
 
-  if (!authReady) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-[#f4f6f9] dark:bg-[#0d1117] gap-3 p-6">
-        <UratexBrandMark className="w-12 h-12" />
-        <div className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-400">
-          <Loader2 className="w-4 h-4 animate-spin text-[#0054A6] dark:text-blue-400" />
-          <span>Checking Google Sign-In configuration...</span>
-        </div>
-      </div>
-    );
-  }
-
   if (!user) {
     return (
-      <GoogleLoginGate
+      <AuthGate
         signingIn={signingIn}
         authError={authError}
-        googleClientConfigured={googleClientConfigured}
-        onSignIn={signInWithGoogle}
+        onSignIn={signInWithPassword}
+        onRegister={registerWithPassword}
+        onClearError={clearAuthError}
       />
     );
   }
@@ -475,7 +471,7 @@ function SuiteAppContent() {
       onToggleTheme={handleToggleTheme}
       user={{
         displayName: employeeProfile.fullName || user.displayName,
-        email: employeeProfile.email || user.email,
+        email: employeeProfile.email || user.email || `@${user.username}`,
         photoURL: employeeProfile.avatarUrl || user.photoURL,
       }}
       onSignOut={signOut}
@@ -495,7 +491,6 @@ function SuiteAppContent() {
       {activeTool === 'profile' && (
         <ProfileView
           profile={employeeProfile}
-          googlePhotoUrl={user.photoURL}
           onSaveProfile={handleSaveEmployeeProfile}
         />
       )}
