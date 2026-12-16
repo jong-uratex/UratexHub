@@ -394,4 +394,3 @@ export function resolveCardBannerImage(bannerUrl?: string | null): string | null
   if (trimmed) return trimmed;
   return DEFAULT_CARD_BANNER_URL;
 }
-

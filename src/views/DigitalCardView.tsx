@@ -29,7 +29,7 @@ import {
   DEFAULT_CARD_BANNER_URL,
   getCardThemeSpec,
   resolveCardBannerImage,
-} from '../data/uratexDirectory';
+} from '../constants/uratexDirectory';
 import {
   BannerAnimationCategory,
   BannerAnimationId,

@@ -33,7 +33,7 @@ import {
   COMPANY_ENTITIES,
   DEFAULT_CARD_BANNER_URL,
   OFFICE_ADDRESSES,
-} from './data/uratexDirectory';
+} from './constants/uratexDirectory';
 import {
   DEFAULT_SIGNATURE_PROFILE,
   decodePortableUrl,

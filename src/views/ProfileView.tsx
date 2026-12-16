@@ -8,7 +8,7 @@ import {
   Upload,
   UserCircle2,
 } from 'lucide-react';
-import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../data/uratexDirectory';
+import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../constants/uratexDirectory';
 import { EmployeeProfile } from '../types/suite';
 import { sanitizeCardSlug } from '../utils/vcard';
 

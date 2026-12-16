@@ -9,7 +9,7 @@ import {
   Phone,
   Share2,
 } from 'lucide-react';
-import { getCardThemeSpec, resolveCardBannerImage } from '../data/uratexDirectory';
+import { getCardThemeSpec, resolveCardBannerImage } from '../constants/uratexDirectory';
 import { BannerAnimationId, CardThemeId } from '../types/suite';
 import { OFFICIAL_URATEX_LOGO_URL } from '../utils/uratexLogoSvg';
 import {

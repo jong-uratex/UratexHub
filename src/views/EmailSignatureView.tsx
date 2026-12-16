@@ -5,7 +5,7 @@ import {
   RotateCcw,
   Save,
 } from 'lucide-react';
-import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../data/uratexDirectory';
+import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../constants/uratexDirectory';
 import { SignatureProfile } from '../types/suite';
 import { DEFAULT_SIGNATURE_PROFILE } from '../utils/storage';
 

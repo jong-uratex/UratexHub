@@ -9,7 +9,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import { getCardThemeSpec } from '../data/uratexDirectory';
+import { getCardThemeSpec } from '../constants/uratexDirectory';
 import { buildBrandedCardQrSvg, drawBrandedCardQrToCanvas } from '../utils/cardQr';
 import {
   buildEmployeeVCard,
