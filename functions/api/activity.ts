@@ -2,6 +2,7 @@ import type { ActivityEntry } from '../../src/types/suite';
 import { addActivity } from '../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireDb,
@@ -19,11 +20,16 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
       return jsonResponse({ error: 'Invalid activity payload.' }, 400);
     }
 
-    const entry = await addActivity(db, user.uid, {
-      tool: body.tool,
-      action: body.action,
-      detail: typeof body.detail === 'string' ? body.detail : '',
-    });
+    const entry = await addActivity(
+      db,
+      user.uid,
+      {
+        tool: body.tool,
+        action: body.action,
+        detail: typeof body.detail === 'string' ? body.detail : '',
+      },
+      getAuditMeta(context.request)
+    );
     return jsonResponse({ entry }, 201);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {

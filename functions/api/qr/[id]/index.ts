@@ -1,6 +1,7 @@
 import { deleteQrPreset, linkQrPresetShortUrl } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireDb,
@@ -24,7 +25,8 @@ export const onRequestPatch = async (context: PagesContext<{ id: string }>): Pro
       user.uid,
       context.params.id || '',
       shortUrl,
-      typeof body.shortLinkId === 'string' ? body.shortLinkId : undefined
+      typeof body.shortLinkId === 'string' ? body.shortLinkId : undefined,
+      getAuditMeta(context.request)
     );
     return jsonResponse({ ok: true });
   } catch (err: unknown) {
@@ -44,7 +46,7 @@ export const onRequestDelete = async (context: PagesContext<{ id: string }>): Pr
     const user = await authenticateRequest(context.request, db);
     if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
 
-    await deleteQrPreset(db, user.uid, context.params.id || '');
+    await deleteQrPreset(db, user.uid, context.params.id || '', getAuditMeta(context.request));
     return jsonResponse({ ok: true });
   } catch (err: unknown) {
     return jsonResponse(

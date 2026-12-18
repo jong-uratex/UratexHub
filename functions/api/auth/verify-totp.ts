@@ -6,6 +6,7 @@ import {
   verifyTotpChallengeAndLogin,
 } from '../../../shared/suiteRepository';
 import {
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireReadyDb,
@@ -24,7 +25,12 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
     }
 
     const challengeHash = await sha256Hex(challengeToken);
-    const user = await verifyTotpChallengeAndLogin(db, challengeHash, body.code);
+    const user = await verifyTotpChallengeAndLogin(
+      db,
+      challengeHash,
+      body.code,
+      getAuditMeta(context.request)
+    );
 
     const sessionToken = generateOpaqueToken(32);
     const sessionHash = await sha256Hex(sessionToken);

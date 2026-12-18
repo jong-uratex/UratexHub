@@ -1,6 +1,7 @@
 import { beginTotpEnrollment, InvalidCredentialsError } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   requireReadyDb,
   type PagesContext,
@@ -14,7 +15,7 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
       return jsonResponse({ error: 'Unauthorized' }, 401);
     }
 
-    const setup = await beginTotpEnrollment(db, user.uid);
+    const setup = await beginTotpEnrollment(db, user.uid, getAuditMeta(context.request));
     return jsonResponse(setup, 200);
   } catch (err: unknown) {
     if (err instanceof InvalidCredentialsError) {

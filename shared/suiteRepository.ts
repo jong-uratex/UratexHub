@@ -1,7 +1,11 @@
 import type {
   ActivityEntry,
+  AdminAuditLogsResponse,
   AdminUserSummary,
   AppSettings,
+  AuditLogCategory,
+  AuditLogEntry,
+  AuditLogStatus,
   BannerAnimationId,
   CardThemeId,
   ClickDeviceType,
@@ -22,6 +26,13 @@ import type {
   TotpPolicy,
   UserRole,
 } from '../src/types/suite';
+import {
+  buildAdminAuditLogsResponse,
+  normalizeAuditCategory,
+  normalizeAuditStatus,
+  type AuditLogFilterOptions,
+  type AuditRequestMeta,
+} from './auditLogs';
 import {
   hashPassword,
   verifyDummyPassword,
@@ -446,7 +457,8 @@ export async function validateRegistrationEmail(
 export async function registerUserWithPassword(
   db: SqlDatabase,
   input: RegisterUserInput,
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike = fetch,
+  meta?: AuditRequestMeta
 ): Promise<AuthUserRecord> {
   const settings = await getAppSettings(db);
   const emailCandidate = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
@@ -508,7 +520,7 @@ export async function registerUserWithPassword(
     .bind(uid, usernameRaw, emailCheck.email, passwordHash, displayName, role, now, now, now)
     .run();
 
-  return {
+  const createdUser: AuthUserRecord = {
     uid,
     username: usernameRaw,
     email: emailCheck.email,
@@ -518,11 +530,24 @@ export async function registerUserWithPassword(
     totpEnabled: false,
     needsTotpSetup: computeNeedsTotpSetup(role, false, settings.totpPolicy),
   };
+
+  await recordAuditEvent(db, {
+    user: createdUser,
+    category: 'auth',
+    eventType: 'user_registered',
+    action: 'Created UratexHub Account',
+    detail: `${createdUser.email} (@${createdUser.username}) · Role: ${createdUser.role}`,
+    status: 'success',
+    meta,
+  });
+
+  return createdUser;
 }
 
 export async function authenticateWithPassword(
   db: SqlDatabase,
-  input: LoginUserInput
+  input: LoginUserInput,
+  meta?: AuditRequestMeta
 ): Promise<PasswordLoginResult> {
   const rawIdentifier =
     typeof input.identifier === 'string'
@@ -556,11 +581,36 @@ export async function authenticateWithPassword(
 
   if (!row || !row.passwordHash) {
     await verifyDummyPassword(password);
+    await recordAuditEvent(db, {
+      actorEmail: identifier.includes('@') ? identifier : '',
+      actorUsername: identifier.includes('@') ? '' : identifier,
+      actorDisplayName: identifier,
+      category: 'security',
+      eventType: 'login_failed',
+      action: 'Failed Sign-In Attempt',
+      detail: `Unknown account identifier: ${identifier}`,
+      status: 'failure',
+      meta,
+    });
     throw new InvalidCredentialsError();
   }
 
   const valid = await verifyPasswordHash(password, String(row.passwordHash));
   if (!valid) {
+    const emailLower = String(row.email || '').trim().toLowerCase();
+    await recordAuditEvent(db, {
+      userId: String(row.uid),
+      actorEmail: emailLower,
+      actorUsername: String(row.username || ''),
+      actorDisplayName: String(row.displayName || row.username || ''),
+      actorRole: normalizeRole(row.role, emailLower),
+      category: 'security',
+      eventType: 'login_failed',
+      action: 'Failed Sign-In Attempt',
+      detail: `Invalid password submitted for ${emailLower || identifier}`,
+      status: 'failure',
+      meta,
+    });
     throw new InvalidCredentialsError();
   }
 
@@ -574,6 +624,17 @@ export async function authenticateWithPassword(
     .run();
 
   const user = buildAuthUserRecord({ ...row, role: enforcedRole }, settings.totpPolicy);
+
+  await recordAuditEvent(db, {
+    user,
+    category: user.totpEnabled ? 'security' : 'auth',
+    eventType: user.totpEnabled ? 'login_totp_challenge' : 'login_password_success',
+    action: user.totpEnabled ? 'Password Verified (2FA Pending)' : 'Signed In to Workspace',
+    detail: user.email,
+    status: 'success',
+    meta,
+  });
+
   return {
     user,
     requiresTwoFactor: user.totpEnabled,
@@ -1375,9 +1436,15 @@ export async function syncShortLinkClicksCount(
 export async function deleteShortLink(
   db: SqlDatabase,
   userId: string,
-  linkId: string
+  linkId: string,
+  meta?: AuditRequestMeta
 ): Promise<void> {
   const safeId = sanitizeId(linkId, 'lnk');
+  const existing = await db
+    .prepare(`SELECT title, short_url AS shortUrl FROM short_links WHERE id = ? AND user_id = ? LIMIT 1`)
+    .bind(safeId, userId)
+    .first<{ title: string; shortUrl: string }>();
+
   await db
     .prepare(`DELETE FROM short_link_clicks WHERE link_id = ? AND user_id = ?`)
     .bind(safeId, userId)
@@ -1386,20 +1453,32 @@ export async function deleteShortLink(
     .prepare(`DELETE FROM short_links WHERE id = ? AND user_id = ?`)
     .bind(safeId, userId)
     .run();
+
+  if (existing) {
+    await recordAuditEventForUserId(db, userId, {
+      category: 'shortener',
+      eventType: 'short_link_deleted',
+      action: `Deleted Short Link (${existing.title})`,
+      detail: existing.shortUrl,
+      status: 'warning',
+      meta,
+    });
+  }
 }
 
 export async function resolveAndTrackShortSlug(
   db: SqlDatabase,
   rawSlug: string,
-  ctx: RequestClientContext
+  ctx: RequestClientContext,
+  meta?: AuditRequestMeta
 ): Promise<{ destinationUrl: string; linkId: string } | null> {
   const cleanSlug = rawSlug.trim();
   if (!cleanSlug || cleanSlug.length > 64) return null;
 
   const row = await db
-    .prepare(`SELECT id, user_id, original_url FROM short_links WHERE slug = ? LIMIT 1`)
+    .prepare(`SELECT id, user_id, title, original_url FROM short_links WHERE slug = ? LIMIT 1`)
     .bind(cleanSlug)
-    .first<{ id: string; user_id: string; original_url: string }>();
+    .first<{ id: string; user_id: string; title: string; original_url: string }>();
 
   if (!row) return null;
 
@@ -1436,6 +1515,15 @@ export async function resolveAndTrackShortSlug(
       )
       .run(),
   ]);
+
+  await recordAuditEventForUserId(db, row.user_id, {
+    category: 'shortener',
+    eventType: 'short_link_redirect',
+    action: `Short Link Opened (/s/${cleanSlug})`,
+    detail: `${row.title || cleanSlug} · ${ctx.source || 'Direct'} · ${ctx.device}`,
+    status: 'success',
+    meta,
+  });
 
   return { destinationUrl: safeDest, linkId: row.id };
 }
@@ -1622,7 +1710,8 @@ export async function linkQrPresetShortUrl(
   userId: string,
   presetId: string,
   shortUrl: string,
-  shortLinkId?: string
+  shortLinkId?: string,
+  meta?: AuditRequestMeta
 ): Promise<void> {
   const safeId = sanitizeId(presetId, 'qr');
   const cleanLinkId =
@@ -1637,14 +1726,29 @@ export async function linkQrPresetShortUrl(
     )
     .bind(shortUrl.trim().slice(0, 2048), cleanLinkId, now, safeId, userId)
     .run();
+
+  await recordAuditEventForUserId(db, userId, {
+    category: 'qr',
+    eventType: 'qr_short_link_attached',
+    action: 'Attached Short URL to QR Preset',
+    detail: shortUrl.trim().slice(0, 240),
+    status: 'success',
+    meta,
+  });
 }
 
 export async function deleteQrPreset(
   db: SqlDatabase,
   userId: string,
-  presetId: string
+  presetId: string,
+  meta?: AuditRequestMeta
 ): Promise<void> {
   const safeId = sanitizeId(presetId, 'qr');
+  const existing = await db
+    .prepare(`SELECT label, type FROM qr_presets WHERE id = ? AND user_id = ? LIMIT 1`)
+    .bind(safeId, userId)
+    .first<{ label: string; type: string }>();
+
   await db
     .prepare(`DELETE FROM qr_scan_events WHERE preset_id = ? AND user_id = ?`)
     .bind(safeId, userId)
@@ -1653,6 +1757,17 @@ export async function deleteQrPreset(
     .prepare(`DELETE FROM qr_presets WHERE id = ? AND user_id = ?`)
     .bind(safeId, userId)
     .run();
+
+  if (existing) {
+    await recordAuditEventForUserId(db, userId, {
+      category: 'qr',
+      eventType: 'qr_preset_deleted',
+      action: `Deleted QR Preset (${existing.label})`,
+      detail: existing.type.toUpperCase(),
+      status: 'warning',
+      meta,
+    });
+  }
 }
 
 export async function recordQrScan(
@@ -1669,13 +1784,14 @@ export async function recordQrScan(
     browser?: string;
     device?: ClickDeviceType;
     channel?: string;
-  }
+  },
+  meta?: AuditRequestMeta
 ): Promise<QrScanEvent | null> {
   const safePresetId = sanitizeId(presetId, 'qr');
   const owned = await db
-    .prepare(`SELECT id FROM qr_presets WHERE id = ? AND user_id = ? LIMIT 1`)
+    .prepare(`SELECT id, label FROM qr_presets WHERE id = ? AND user_id = ? LIMIT 1`)
     .bind(safePresetId, userId)
-    .first<{ id: string }>();
+    .first<{ id: string; label: string }>();
 
   if (!owned) return null;
 
@@ -1724,6 +1840,15 @@ export async function recordQrScan(
       )
       .run(),
   ]);
+
+  await recordAuditEventForUserId(db, userId, {
+    category: 'qr',
+    eventType: 'qr_scan_recorded',
+    action: `Recorded QR Scan (${owned.label})`,
+    detail: `${event.channel} · ${event.os} (${event.device})`,
+    status: 'success',
+    meta,
+  });
 
   return event;
 }
@@ -1792,7 +1917,8 @@ export async function incrementMetric(
 export async function addActivity(
   db: SqlDatabase,
   userId: string,
-  entry: Omit<ActivityEntry, 'id' | 'timestamp'>
+  entry: Omit<ActivityEntry, 'id' | 'timestamp'>,
+  meta?: AuditRequestMeta
 ): Promise<ActivityEntry> {
   const id = makeId('act');
   const now = new Date().toISOString();
@@ -1807,6 +1933,16 @@ export async function addActivity(
     )
     .bind(id, userId, tool, action, detail, now)
     .run();
+
+  await recordAuditEventForUserId(db, userId, {
+    category: tool,
+    eventType: 'tool_activity',
+    action,
+    detail,
+    status: 'success',
+    meta,
+    createdAt: now,
+  });
 
   return {
     id,
@@ -1997,6 +2133,91 @@ export async function ensureSchemaUpgraded(db: SqlDatabase): Promise<void> {
     .bind(SUPER_ADMIN_EMAIL)
     .run();
 
+  // Organization-wide audit logs table
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS system_event_logs (
+         id TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL DEFAULT '',
+         actor_email TEXT NOT NULL DEFAULT '',
+         actor_username TEXT NOT NULL DEFAULT '',
+         actor_display_name TEXT NOT NULL DEFAULT '',
+         actor_role TEXT NOT NULL DEFAULT '',
+         category TEXT NOT NULL CHECK (category IN ('auth', 'security', 'admin', 'profile', 'card', 'qr', 'shortener', 'signature', 'logos', 'system')),
+         event_type TEXT NOT NULL,
+         action TEXT NOT NULL,
+         detail TEXT NOT NULL DEFAULT '',
+         status TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'warning', 'failure')),
+         ip_or_geo TEXT NOT NULL DEFAULT '',
+         user_agent TEXT NOT NULL DEFAULT '',
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+       )`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_system_event_logs_created ON system_event_logs (created_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_system_event_logs_category_created ON system_event_logs (category, created_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_system_event_logs_user_created ON system_event_logs (user_id, created_at DESC)`
+    )
+    .run();
+
+  // Safe one-time backfill from prior activity_logs if system_event_logs is empty
+  try {
+    const existingLogCount = await db
+      .prepare(`SELECT COUNT(*) AS total FROM system_event_logs`)
+      .first<{ total: number }>();
+
+    if (Number(existingLogCount?.total ?? 0) === 0) {
+      const priorActivities = await db
+        .prepare(
+          `SELECT al.id, al.user_id AS userId, al.tool, al.action, al.detail, al.created_at AS createdAt,
+                  u.email, u.username, u.display_name AS displayName, u.role
+           FROM activity_logs al
+           INNER JOIN users u ON u.id = al.user_id
+           ORDER BY al.created_at DESC
+           LIMIT 500`
+        )
+        .all<Record<string, unknown>>();
+
+      for (const row of priorActivities.results || []) {
+        const email = String(row.email || '').trim().toLowerCase();
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO system_event_logs (
+               id, user_id, actor_email, actor_username, actor_display_name, actor_role,
+               category, event_type, action, detail, status, ip_or_geo, user_agent, created_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'historical_activity', ?, ?, 'success', '', '', ?)`
+          )
+          .bind(
+            `log-bf-${String(row.id)}`,
+            String(row.userId),
+            email,
+            String(row.username || ''),
+            String(row.displayName || row.username || ''),
+            normalizeRole(row.role, email),
+            normalizeAuditCategory(row.tool),
+            String(row.action || 'Workspace Action').slice(0, 160),
+            String(row.detail || '').slice(0, 240),
+            String(row.createdAt || new Date().toISOString())
+          )
+          .run();
+      }
+    }
+  } catch {
+    // Ignore if activity_logs does not exist yet
+  }
+
   upgradedDbs.add(db);
 }
 
@@ -2041,7 +2262,8 @@ export async function createTotpChallenge(
 export async function verifyTotpChallengeAndLogin(
   db: SqlDatabase,
   tokenHash: string,
-  rawCode: unknown
+  rawCode: unknown,
+  meta?: AuditRequestMeta
 ): Promise<AuthUserRecord> {
   const code = typeof rawCode === 'string' ? rawCode.trim() : '';
   if (!code) {
@@ -2068,6 +2290,14 @@ export async function verifyTotpChallengeAndLogin(
   ]);
 
   if (!row) {
+    await recordAuditEvent(db, {
+      category: 'security',
+      eventType: 'totp_verify_failed',
+      action: 'Failed 2FA Verification',
+      detail: 'Expired or invalid two-factor challenge token',
+      status: 'failure',
+      meta,
+    });
     throw new InvalidCredentialsError(
       'Two-factor authentication challenge expired. Please sign in with your password again.'
     );
@@ -2091,7 +2321,17 @@ export async function verifyTotpChallengeAndLogin(
         .run(),
       db.prepare(`DELETE FROM totp_challenges WHERE token_hash = ?`).bind(tokenHash).run(),
     ]);
-    return buildAuthUserRecord(row, settings.totpPolicy);
+    const authedUser = buildAuthUserRecord(row, settings.totpPolicy);
+    await recordAuditEvent(db, {
+      user: authedUser,
+      category: 'security',
+      eventType: 'login_totp_verified',
+      action: 'Signed In with Google Authenticator 2FA',
+      detail: authedUser.email,
+      status: 'success',
+      meta,
+    });
+    return authedUser;
   }
 
   const backupHashes = parseBackupHashes(row.totpBackupCodesJson);
@@ -2106,20 +2346,46 @@ export async function verifyTotpChallengeAndLogin(
         .run(),
       db.prepare(`DELETE FROM totp_challenges WHERE token_hash = ?`).bind(tokenHash).run(),
     ]);
-    return buildAuthUserRecord(row, settings.totpPolicy);
+    const authedUser = buildAuthUserRecord(row, settings.totpPolicy);
+    await recordAuditEvent(db, {
+      user: authedUser,
+      category: 'security',
+      eventType: 'login_totp_backup_verified',
+      action: 'Signed In via 2FA Backup Recovery Code',
+      detail: `${authedUser.email} (${backupResult.remainingHashes.length} backup codes remaining)`,
+      status: 'warning',
+      meta,
+    });
+    return authedUser;
   }
+
+  const emailLower = String(row.email || '').trim().toLowerCase();
+  await recordAuditEvent(db, {
+    userId: uid,
+    actorEmail: emailLower,
+    actorUsername: String(row.username || ''),
+    actorDisplayName: String(row.displayName || row.username || ''),
+    actorRole: normalizeRole(row.role, emailLower),
+    category: 'security',
+    eventType: 'totp_verify_failed',
+    action: 'Failed 2FA Verification',
+    detail: `Invalid Google Authenticator or backup code submitted for ${emailLower}`,
+    status: 'failure',
+    meta,
+  });
 
   throw new ValidationError('Invalid Google Authenticator code or backup recovery code.');
 }
 
 export async function beginTotpEnrollment(
   db: SqlDatabase,
-  userId: string
+  userId: string,
+  meta?: AuditRequestMeta
 ): Promise<{ secret: string; otpauthUri: string; accountName: string }> {
   const row = await db
-    .prepare(`SELECT email, username FROM users WHERE id = ? LIMIT 1`)
+    .prepare(`SELECT email, username, display_name AS displayName, role FROM users WHERE id = ? LIMIT 1`)
     .bind(userId)
-    .first<{ email: string; username: string }>();
+    .first<{ email: string; username: string; displayName: string; role: string }>();
 
   if (!row) {
     throw new InvalidCredentialsError('User account not found.');
@@ -2139,13 +2405,29 @@ export async function beginTotpEnrollment(
     .bind(secret, now, userId)
     .run();
 
+  const emailLower = String(row.email || '').trim().toLowerCase();
+  await recordAuditEvent(db, {
+    userId,
+    actorEmail: emailLower,
+    actorUsername: String(row.username || ''),
+    actorDisplayName: String(row.displayName || row.username || ''),
+    actorRole: normalizeRole(row.role, emailLower),
+    category: 'security',
+    eventType: 'totp_setup_started',
+    action: 'Started Google Authenticator 2FA Setup',
+    detail: accountName,
+    status: 'success',
+    meta,
+  });
+
   return { secret, otpauthUri, accountName };
 }
 
 export async function confirmTotpEnrollment(
   db: SqlDatabase,
   userId: string,
-  rawCode: unknown
+  rawCode: unknown,
+  meta?: AuditRequestMeta
 ): Promise<{ user: AuthUserRecord; backupCodes: string[] }> {
   const code = typeof rawCode === 'string' ? rawCode.trim() : '';
   if (!code) {
@@ -2198,6 +2480,17 @@ export async function confirmTotpEnrollment(
     .run();
 
   const user = buildAuthUserRecord({ ...row, totpEnabled: 1 }, settings.totpPolicy);
+
+  await recordAuditEvent(db, {
+    user,
+    category: 'security',
+    eventType: 'totp_enabled',
+    action: 'Activated Google Authenticator 2FA',
+    detail: `${user.email} (8 backup codes issued)`,
+    status: 'success',
+    meta,
+  });
+
   return { user, backupCodes: plainCodes };
 }
 
@@ -2205,7 +2498,8 @@ export async function disableTotpEnrollment(
   db: SqlDatabase,
   userId: string,
   rawPassword: unknown,
-  rawCode: unknown
+  rawCode: unknown,
+  meta?: AuditRequestMeta
 ): Promise<AuthUserRecord> {
   const password = typeof rawPassword === 'string' ? rawPassword : '';
   const code = typeof rawCode === 'string' ? rawCode.trim() : '';
@@ -2277,7 +2571,19 @@ export async function disableTotpEnrollment(
     .bind(now, userId)
     .run();
 
-  return buildAuthUserRecord({ ...row, totpEnabled: 0 }, settings.totpPolicy);
+  const updatedUser = buildAuthUserRecord({ ...row, totpEnabled: 0 }, settings.totpPolicy);
+
+  await recordAuditEvent(db, {
+    user: updatedUser,
+    category: 'security',
+    eventType: 'totp_disabled',
+    action: 'Disabled Google Authenticator 2FA',
+    detail: updatedUser.email,
+    status: 'warning',
+    meta,
+  });
+
+  return updatedUser;
 }
 
 // ============================================================================
@@ -2396,7 +2702,8 @@ export async function getPublicAppConfig(
 export async function updateAppSettings(
   db: SqlDatabase,
   actor: AuthUserRecord,
-  patch: Partial<AppSettings>
+  patch: Partial<AppSettings>,
+  meta?: AuditRequestMeta
 ): Promise<AppSettings> {
   if (!isAdminRole(actor.role)) {
     throw new ForbiddenError('Administrator access is required to update application settings.');
@@ -2404,32 +2711,47 @@ export async function updateAppSettings(
 
   const current = await getAppSettings(db);
   const next: AppSettings = { ...current };
+  const changedKeys: string[] = [];
 
   if (typeof patch.portalName === 'string') {
     const cleaned = patch.portalName.trim().slice(0, 80);
     if (cleaned.length < 2) {
       throw new ValidationError('Portal name must be at least 2 characters.');
     }
+    if (cleaned !== current.portalName) changedKeys.push('portalName');
     next.portalName = cleaned;
   }
 
   if (typeof patch.portalSubtitle === 'string') {
-    next.portalSubtitle = patch.portalSubtitle.trim().slice(0, 140);
+    const cleaned = patch.portalSubtitle.trim().slice(0, 140);
+    if (cleaned !== current.portalSubtitle) changedKeys.push('portalSubtitle');
+    next.portalSubtitle = cleaned;
   }
 
   if (typeof patch.maintenanceNotice === 'string') {
-    next.maintenanceNotice = patch.maintenanceNotice.trim().slice(0, 300);
+    const cleaned = patch.maintenanceNotice.trim().slice(0, 300);
+    if (cleaned !== current.maintenanceNotice) changedKeys.push('maintenanceNotice');
+    next.maintenanceNotice = cleaned;
   }
 
   if (typeof patch.allowRegistration === 'boolean') {
+    if (patch.allowRegistration !== current.allowRegistration) {
+      changedKeys.push(`allowRegistration=${patch.allowRegistration}`);
+    }
     next.allowRegistration = patch.allowRegistration;
   }
 
   if (typeof patch.enforceMxValidation === 'boolean') {
+    if (patch.enforceMxValidation !== current.enforceMxValidation) {
+      changedKeys.push(`enforceMxValidation=${patch.enforceMxValidation}`);
+    }
     next.enforceMxValidation = patch.enforceMxValidation;
   }
 
   if (typeof patch.requirePreApprovedEmails === 'boolean') {
+    if (patch.requirePreApprovedEmails !== current.requirePreApprovedEmails) {
+      changedKeys.push(`requirePreApprovedEmails=${patch.requirePreApprovedEmails}`);
+    }
     next.requirePreApprovedEmails = patch.requirePreApprovedEmails;
   }
 
@@ -2452,12 +2774,18 @@ export async function updateAppSettings(
       }
       if (validList.length >= 500) break;
     }
+    if (JSON.stringify(validList) !== JSON.stringify(current.preApprovedEmails)) {
+      changedKeys.push(`preApprovedEmails(${validList.length})`);
+    }
     next.preApprovedEmails = validList;
   }
 
   if (typeof patch.totpPolicy === 'string') {
     if (!VALID_TOTP_POLICIES.includes(patch.totpPolicy)) {
       throw new ValidationError('Invalid 2FA policy selection.');
+    }
+    if (patch.totpPolicy !== current.totpPolicy) {
+      changedKeys.push(`totpPolicy=${patch.totpPolicy}`);
     }
     next.totpPolicy = patch.totpPolicy;
   }
@@ -2467,6 +2795,7 @@ export async function updateAppSettings(
     if (!cleaned) {
       throw new ValidationError('Default company name cannot be empty.');
     }
+    if (cleaned !== current.defaultCompany) changedKeys.push('defaultCompany');
     next.defaultCompany = cleaned;
   }
 
@@ -2475,6 +2804,7 @@ export async function updateAppSettings(
     if (!safeUrl) {
       throw new ValidationError('Default website must be a valid http:// or https:// URL.');
     }
+    if (safeUrl !== current.defaultWebsite) changedKeys.push('defaultWebsite');
     next.defaultWebsite = safeUrl;
   }
 
@@ -2484,6 +2814,9 @@ export async function updateAppSettings(
       patch.urlShortenerProviderDefault !== 'portable'
     ) {
       throw new ValidationError('Invalid URL shortener default provider.');
+    }
+    if (patch.urlShortenerProviderDefault !== current.urlShortenerProviderDefault) {
+      changedKeys.push(`urlShortenerProviderDefault=${patch.urlShortenerProviderDefault}`);
     }
     next.urlShortenerProviderDefault = patch.urlShortenerProviderDefault;
   }
@@ -2517,6 +2850,19 @@ export async function updateAppSettings(
       .bind(key, value, actorLabel, now)
       .run();
   }
+
+  await recordAuditEvent(db, {
+    user: actor,
+    category: 'admin',
+    eventType: 'admin_settings_updated',
+    action: 'Updated Admin App Settings',
+    detail:
+      changedKeys.length > 0
+        ? `Updated: ${changedKeys.join(', ')}`
+        : 'Saved workspace configuration',
+    status: 'success',
+    meta,
+  });
 
   return {
     ...next,
@@ -2572,7 +2918,8 @@ export async function updateUserRole(
   db: SqlDatabase,
   actor: AuthUserRecord,
   targetUid: string,
-  nextRoleRaw: unknown
+  nextRoleRaw: unknown,
+  meta?: AuditRequestMeta
 ): Promise<AdminUserSummary> {
   if (!isAdminRole(actor.role)) {
     throw new ForbiddenError('Administrator access is required to change user roles.');
@@ -2624,13 +2971,24 @@ export async function updateUserRole(
     .bind(nextRole, now, targetUid)
     .run();
 
+  await recordAuditEvent(db, {
+    user: actor,
+    category: 'admin',
+    eventType: 'user_role_changed',
+    action: `Changed User Level (${targetEmail})`,
+    detail: `${currentRole} → ${nextRole}`,
+    status: 'warning',
+    meta,
+  });
+
   return toAdminUserSummary({ ...target, role: nextRole });
 }
 
 export async function adminResetUserTotp(
   db: SqlDatabase,
   actor: AuthUserRecord,
-  targetUid: string
+  targetUid: string,
+  meta?: AuditRequestMeta
 ): Promise<AdminUserSummary> {
   if (!isAdminRole(actor.role)) {
     throw new ForbiddenError('Administrator access is required to reset user 2FA.');
@@ -2674,6 +3032,16 @@ export async function adminResetUserTotp(
     )
     .bind(now, targetUid)
     .run();
+
+  await recordAuditEvent(db, {
+    user: actor,
+    category: 'security',
+    eventType: 'admin_reset_totp',
+    action: `Reset 2FA for ${targetEmail}`,
+    detail: `Google Authenticator reset by ${actor.email}`,
+    status: 'warning',
+    meta,
+  });
 
   return toAdminUserSummary({ ...target, totpEnabled: 0 });
 }
@@ -2841,3 +3209,186 @@ export async function getSignatureAnalyticsReport(
   return aggregateSignatureAnalytics(allEvents, { scope: 'organization' });
 }
 
+// ============================================================================
+// Organization-Wide Activity & Event Audit Logs (Admin Settings)
+// ============================================================================
+
+export interface RecordAuditEventInput {
+  user?: AuthUserRecord | null;
+  userId?: string;
+  actorEmail?: string;
+  actorUsername?: string;
+  actorDisplayName?: string;
+  actorRole?: UserRole | '';
+  category: AuditLogCategory;
+  eventType: string;
+  action: string;
+  detail?: string;
+  status?: AuditLogStatus;
+  meta?: AuditRequestMeta;
+  createdAt?: string;
+}
+
+export async function recordAuditEvent(
+  db: SqlDatabase,
+  input: RecordAuditEventInput
+): Promise<AuditLogEntry> {
+  await ensureSchemaUpgraded(db);
+
+  const id = makeId('log');
+  const createdAt = input.createdAt || new Date().toISOString();
+  const userId = (input.user?.uid ?? input.userId ?? '').slice(0, 128);
+  const actorEmail = (input.user?.email ?? input.actorEmail ?? '').trim().toLowerCase().slice(0, 254);
+  const actorUsername = (input.user?.username ?? input.actorUsername ?? '').trim().slice(0, 64);
+  const actorDisplayName = (input.user?.displayName ?? input.actorDisplayName ?? actorUsername ?? actorEmail).trim().slice(0, 120);
+  const actorRole: UserRole | '' = input.user?.role
+    ? input.user.role
+    : input.actorRole
+    ? normalizeRole(input.actorRole, actorEmail)
+    : '';
+  const category = normalizeAuditCategory(input.category);
+  const eventType = (input.eventType.trim() || 'workspace_event').slice(0, 80);
+  const action = (input.action.trim() || 'Workspace Activity').slice(0, 160);
+  const detail = (input.detail?.trim() || '').slice(0, 300);
+  const status = normalizeAuditStatus(input.status);
+  const ipOrGeo = (input.meta?.ipOrGeo?.trim() || '').slice(0, 140);
+  const userAgent = (input.meta?.userAgent?.trim() || '').slice(0, 160);
+
+  await db
+    .prepare(
+      `INSERT INTO system_event_logs (
+         id, user_id, actor_email, actor_username, actor_display_name, actor_role,
+         category, event_type, action, detail, status, ip_or_geo, user_agent, created_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      userId,
+      actorEmail,
+      actorUsername,
+      actorDisplayName,
+      actorRole,
+      category,
+      eventType,
+      action,
+      detail,
+      status,
+      ipOrGeo,
+      userAgent,
+      createdAt
+    )
+    .run();
+
+  return {
+    id,
+    userId,
+    actorEmail,
+    actorUsername,
+    actorDisplayName,
+    actorRole,
+    category,
+    eventType,
+    action,
+    detail,
+    status,
+    ipOrGeo,
+    userAgent,
+    createdAt,
+  };
+}
+
+async function recordAuditEventForUserId(
+  db: SqlDatabase,
+  userId: string,
+  input: Omit<RecordAuditEventInput, 'user' | 'userId' | 'actorEmail' | 'actorUsername' | 'actorDisplayName' | 'actorRole'>
+): Promise<void> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT email, username, display_name AS displayName, role FROM users WHERE id = ? LIMIT 1`
+      )
+      .bind(userId)
+      .first<{ email: string; username: string; displayName: string; role: string }>();
+
+    const email = row ? String(row.email || '').trim().toLowerCase() : '';
+    await recordAuditEvent(db, {
+      ...input,
+      userId,
+      actorEmail: email,
+      actorUsername: row ? String(row.username || '') : '',
+      actorDisplayName: row ? String(row.displayName || row.username || '') : '',
+      actorRole: row ? normalizeRole(row.role, email) : '',
+    });
+  } catch {
+    // Non-blocking audit logging for background event helpers
+  }
+}
+
+function mapAuditLogRow(row: Record<string, unknown>): AuditLogEntry {
+  const actorEmail = String(row.actorEmail || '').trim().toLowerCase();
+  const rawRole = String(row.actorRole || '').trim();
+  const actorRole: UserRole | '' = rawRole ? normalizeRole(rawRole, actorEmail) : '';
+  return {
+    id: String(row.id),
+    userId: String(row.userId || ''),
+    actorEmail,
+    actorUsername: String(row.actorUsername || ''),
+    actorDisplayName: String(row.actorDisplayName || ''),
+    actorRole,
+    category: normalizeAuditCategory(row.category),
+    eventType: String(row.eventType || 'workspace_event'),
+    action: String(row.action || ''),
+    detail: String(row.detail || ''),
+    status: normalizeAuditStatus(row.status),
+    ipOrGeo: String(row.ipOrGeo || ''),
+    userAgent: String(row.userAgent || ''),
+    createdAt: String(row.createdAt || new Date().toISOString()),
+  };
+}
+
+export async function listAdminAuditLogs(
+  db: SqlDatabase,
+  actor: AuthUserRecord,
+  options: AuditLogFilterOptions & { limit?: number } = {}
+): Promise<AdminAuditLogsResponse> {
+  if (!isAdminRole(actor.role)) {
+    throw new ForbiddenError('Administrator access is required to view activity and event logs.');
+  }
+
+  await ensureSchemaUpgraded(db);
+
+  const safeLimit = Math.min(1000, Math.max(10, Math.floor(options.limit || 500)));
+
+  const [countRes, rowsRes] = await Promise.all([
+    db.prepare(`SELECT COUNT(*) AS total FROM system_event_logs`).first<{ total: number }>(),
+    db
+      .prepare(
+        `SELECT l.id,
+                l.user_id AS userId,
+                COALESCE(NULLIF(l.actor_email, ''), u.email, '') AS actorEmail,
+                COALESCE(NULLIF(l.actor_username, ''), u.username, '') AS actorUsername,
+                COALESCE(NULLIF(l.actor_display_name, ''), u.display_name, u.username, '') AS actorDisplayName,
+                COALESCE(NULLIF(l.actor_role, ''), u.role, '') AS actorRole,
+                l.category,
+                l.event_type AS eventType,
+                l.action,
+                l.detail,
+                l.status,
+                l.ip_or_geo AS ipOrGeo,
+                l.user_agent AS userAgent,
+                l.created_at AS createdAt
+         FROM system_event_logs l
+         LEFT JOIN users u ON u.id = l.user_id
+         ORDER BY l.created_at DESC
+         LIMIT ?`
+      )
+      .bind(safeLimit)
+      .all<Record<string, unknown>>(),
+  ]);
+
+  const entries = (rowsRes.results || []).map(mapAuditLogRow);
+  const totalStored = Number(countRes?.total ?? entries.length);
+
+  return buildAdminAuditLogsResponse(entries, options, totalStored);
+}

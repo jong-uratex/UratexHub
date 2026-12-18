@@ -1,8 +1,13 @@
 import { sha256Hex } from '../../../shared/crypto';
-import { deleteSession } from '../../../shared/suiteRepository';
+import {
+  deleteSession,
+  getSessionUser,
+  recordAuditEvent,
+} from '../../../shared/suiteRepository';
 import {
   authenticateRequest,
   extractBearerToken,
+  getAuditMeta,
   jsonResponse,
   requireDb,
   type PagesContext,
@@ -30,7 +35,19 @@ export const onRequestDelete = async (context: PagesContext): Promise<Response> 
     const token = extractBearerToken(context.request);
     if (token) {
       const hash = await sha256Hex(token);
+      const user = await getSessionUser(db, hash).catch(() => null);
       await deleteSession(db, hash);
+      if (user) {
+        await recordAuditEvent(db, {
+          user,
+          category: 'auth',
+          eventType: 'logout',
+          action: 'Signed Out of Workspace',
+          detail: user.email,
+          status: 'success',
+          meta: getAuditMeta(context.request),
+        });
+      }
     }
     return jsonResponse({ ok: true });
   } catch (err: unknown) {

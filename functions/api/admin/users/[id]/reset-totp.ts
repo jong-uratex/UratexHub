@@ -5,6 +5,7 @@ import {
 } from '../../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   isAdminAuthorized,
   jsonResponse,
   requireReadyDb,
@@ -25,7 +26,12 @@ export const onRequestPost = async (
     }
 
     const targetUid = decodeURIComponent(context.params.id || '');
-    const updatedUser = await adminResetUserTotp(db, user, targetUid);
+    const updatedUser = await adminResetUserTotp(
+      db,
+      user,
+      targetUid,
+      getAuditMeta(context.request)
+    );
     return jsonResponse({ user: updatedUser }, 200);
   } catch (err: unknown) {
     if (err instanceof ValidationError) {

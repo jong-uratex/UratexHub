@@ -5,6 +5,7 @@ import {
 } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireReadyDb,
@@ -20,7 +21,12 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
     }
 
     const body = await parseJsonBody<{ code?: unknown }>(context.request);
-    const result = await confirmTotpEnrollment(db, user.uid, body.code);
+    const result = await confirmTotpEnrollment(
+      db,
+      user.uid,
+      body.code,
+      getAuditMeta(context.request)
+    );
     return jsonResponse(result, 200);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {

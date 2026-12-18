@@ -6,6 +6,7 @@ import {
 } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireReadyDb,
@@ -21,7 +22,13 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
     }
 
     const body = await parseJsonBody<{ password?: unknown; code?: unknown }>(context.request);
-    const updatedUser = await disableTotpEnrollment(db, user.uid, body.password, body.code);
+    const updatedUser = await disableTotpEnrollment(
+      db,
+      user.uid,
+      body.password,
+      body.code,
+      getAuditMeta(context.request)
+    );
     return jsonResponse({ user: updatedUser }, 200);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {

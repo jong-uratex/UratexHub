@@ -14,6 +14,7 @@ import type {
   SignatureProfile,
   SuiteMetrics,
 } from './src/types/suite';
+import { extractAuditRequestMeta, type AuditRequestMeta } from './shared/auditLogs';
 import { generateOpaqueToken, sha256Hex } from './shared/crypto';
 import { NodeSqliteD1Adapter } from './shared/nodeSqliteAdapter';
 import { classifyRequestContext } from './shared/shortenerLogic';
@@ -47,9 +48,11 @@ import {
   InvalidCredentialsError,
   isAdminRole,
   linkQrPresetShortUrl,
+  listAdminAuditLogs,
   listAdminUsers,
   listQrScans,
   loadWorkspace,
+  recordAuditEvent,
   recordQrScan,
   recordShortLinkClick,
   recordSignatureGeneration,
@@ -129,6 +132,10 @@ function getRequestOrigin(req: Request): string {
   return `http://localhost:${Number(process.env.PORT) || 3000}`;
 }
 
+function getAuditMeta(req: Request): AuditRequestMeta {
+  return extractAuditRequestMeta((name) => req.get(name), req.ip);
+}
+
 async function startServer() {
   const schemaPath = path.resolve(__dirname, 'schema.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
@@ -174,7 +181,7 @@ async function startServer() {
 
   app.post('/api/auth/register', async (req: Request, res: Response) => {
     try {
-      const user = await registerUserWithPassword(db, req.body || {});
+      const user = await registerUserWithPassword(db, req.body || {}, fetch, getAuditMeta(req));
       const sessionToken = generateOpaqueToken(32);
       const tokenHash = await sha256Hex(sessionToken);
       await createSession(db, user.uid, tokenHash, 7);
@@ -197,7 +204,7 @@ async function startServer() {
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     try {
-      const result = await authenticateWithPassword(db, req.body || {});
+      const result = await authenticateWithPassword(db, req.body || {}, getAuditMeta(req));
 
       if (result.requiresTwoFactor) {
         const challengeToken = generateOpaqueToken(32);
@@ -248,7 +255,12 @@ async function startServer() {
       }
 
       const challengeHash = await sha256Hex(challengeToken);
-      const user = await verifyTotpChallengeAndLogin(db, challengeHash, req.body?.code);
+      const user = await verifyTotpChallengeAndLogin(
+        db,
+        challengeHash,
+        req.body?.code,
+        getAuditMeta(req)
+      );
 
       const sessionToken = generateOpaqueToken(32);
       const sessionHash = await sha256Hex(sessionToken);
@@ -290,7 +302,19 @@ async function startServer() {
       const token = extractBearerToken(req);
       if (token) {
         const hash = await sha256Hex(token);
+        const user = await getSessionUser(db, hash);
         await deleteSession(db, hash);
+        if (user) {
+          await recordAuditEvent(db, {
+            user,
+            category: 'auth',
+            eventType: 'logout',
+            action: 'Signed Out of Workspace',
+            detail: user.email,
+            status: 'success',
+            meta: getAuditMeta(req),
+          });
+        }
       }
       res.set('Cache-Control', 'no-store').json({ ok: true });
     } catch (err: unknown) {
@@ -307,7 +331,7 @@ async function startServer() {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
-      const setup = await beginTotpEnrollment(db, user.uid);
+      const setup = await beginTotpEnrollment(db, user.uid, getAuditMeta(req));
       res.set('Cache-Control', 'no-store').json(setup);
     } catch (err: unknown) {
       if (err instanceof InvalidCredentialsError) {
@@ -327,7 +351,7 @@ async function startServer() {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
-      const result = await confirmTotpEnrollment(db, user.uid, req.body?.code);
+      const result = await confirmTotpEnrollment(db, user.uid, req.body?.code, getAuditMeta(req));
       res.set('Cache-Control', 'no-store').json(result);
     } catch (err: unknown) {
       if (err instanceof ValidationError) {
@@ -355,7 +379,8 @@ async function startServer() {
         db,
         user.uid,
         req.body?.password,
-        req.body?.code
+        req.body?.code,
+        getAuditMeta(req)
       );
       res.set('Cache-Control', 'no-store').json({ user: updatedUser });
     } catch (err: unknown) {
@@ -417,7 +442,8 @@ async function startServer() {
       const settings = await updateAppSettings(
         db,
         user,
-        (req.body || {}) as Partial<AppSettings>
+        (req.body || {}) as Partial<AppSettings>,
+        getAuditMeta(req)
       );
       res.set('Cache-Control', 'no-store').json({ settings });
     } catch (err: unknown) {
@@ -471,7 +497,13 @@ async function startServer() {
         return;
       }
       const rawId = typeof req.params.id === 'string' ? req.params.id : '';
-      const updatedUser = await updateUserRole(db, user, safeDecodeParam(rawId), req.body?.role);
+      const updatedUser = await updateUserRole(
+        db,
+        user,
+        safeDecodeParam(rawId),
+        req.body?.role,
+        getAuditMeta(req)
+      );
       res.set('Cache-Control', 'no-store').json({ user: updatedUser });
     } catch (err: unknown) {
       if (err instanceof ValidationError) {
@@ -500,7 +532,12 @@ async function startServer() {
         return;
       }
       const rawId = typeof req.params.id === 'string' ? req.params.id : '';
-      const updatedUser = await adminResetUserTotp(db, user, safeDecodeParam(rawId));
+      const updatedUser = await adminResetUserTotp(
+        db,
+        user,
+        safeDecodeParam(rawId),
+        getAuditMeta(req)
+      );
       res.set('Cache-Control', 'no-store').json({ user: updatedUser });
     } catch (err: unknown) {
       if (err instanceof ValidationError) {
@@ -513,6 +550,39 @@ async function startServer() {
       }
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to reset user authenticator.',
+      });
+    }
+  });
+
+  app.get('/api/admin/logs', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res
+          .status(403)
+          .json({ error: 'Administrator access is required to view activity and event logs.' });
+        return;
+      }
+      const rawLimit = Number(req.query.limit || 500);
+      const report = await listAdminAuditLogs(db, user, {
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        userId: typeof req.query.userId === 'string' ? req.query.userId : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 500,
+      });
+      res.set('Cache-Control', 'no-store').json(report);
+    } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load activity and event logs.',
       });
     }
   });
@@ -680,7 +750,7 @@ async function startServer() {
         return;
       }
       const linkId = typeof req.params.id === 'string' ? req.params.id : '';
-      await deleteShortLink(db, user.uid, linkId);
+      await deleteShortLink(db, user.uid, linkId, getAuditMeta(req));
       res.json({ ok: true });
     } catch (err: unknown) {
       res.status(500).json({
@@ -779,7 +849,8 @@ async function startServer() {
         user.uid,
         presetId,
         shortUrl,
-        typeof req.body?.shortLinkId === 'string' ? req.body.shortLinkId : undefined
+        typeof req.body?.shortLinkId === 'string' ? req.body.shortLinkId : undefined,
+        getAuditMeta(req)
       );
       res.json({ ok: true });
     } catch (err: unknown) {
@@ -797,7 +868,7 @@ async function startServer() {
         return;
       }
       const presetId = typeof req.params.id === 'string' ? req.params.id : '';
-      await deleteQrPreset(db, user.uid, presetId);
+      await deleteQrPreset(db, user.uid, presetId, getAuditMeta(req));
       res.json({ ok: true });
     } catch (err: unknown) {
       res.status(500).json({
@@ -842,7 +913,7 @@ async function startServer() {
         device?: ClickDeviceType;
         channel?: string;
       };
-      const event = await recordQrScan(db, user.uid, presetId, body);
+      const event = await recordQrScan(db, user.uid, presetId, body, getAuditMeta(req));
       if (!event) {
         res.status(404).json({ error: 'QR preset not found.' });
         return;
@@ -888,11 +959,16 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid activity payload.' });
         return;
       }
-      const entry = await addActivity(db, user.uid, {
-        tool: body.tool,
-        action: body.action,
-        detail: typeof body.detail === 'string' ? body.detail : '',
-      });
+      const entry = await addActivity(
+        db,
+        user.uid,
+        {
+          tool: body.tool,
+          action: body.action,
+          detail: typeof body.detail === 'string' ? body.detail : '',
+        },
+        getAuditMeta(req)
+      );
       res.status(201).json({ entry });
     } catch (err: unknown) {
       res.status(500).json({
@@ -922,7 +998,7 @@ async function startServer() {
       const rawParam = typeof req.params.slug === 'string' ? req.params.slug : '';
       const rawSlug = safeDecodeParam(rawParam);
       const clientCtx = classifyRequestContext((name) => req.get(name));
-      const resolved = await resolveAndTrackShortSlug(db, rawSlug, clientCtx);
+      const resolved = await resolveAndTrackShortSlug(db, rawSlug, clientCtx, getAuditMeta(req));
 
       if (!resolved) {
         const origin = getRequestOrigin(req);

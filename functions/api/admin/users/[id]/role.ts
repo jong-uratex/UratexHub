@@ -5,6 +5,7 @@ import {
 } from '../../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   isAdminAuthorized,
   jsonResponse,
   parseJsonBody,
@@ -27,7 +28,13 @@ export const onRequestPatch = async (
 
     const targetUid = decodeURIComponent(context.params.id || '');
     const body = await parseJsonBody<{ role?: unknown }>(context.request);
-    const updatedUser = await updateUserRole(db, user, targetUid, body.role);
+    const updatedUser = await updateUserRole(
+      db,
+      user,
+      targetUid,
+      body.role,
+      getAuditMeta(context.request)
+    );
     return jsonResponse({ user: updatedUser }, 200);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {

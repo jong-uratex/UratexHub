@@ -2,6 +2,7 @@ import type { ClickDeviceType, QrOsType } from '../../../../src/types/suite';
 import { listQrScans, recordQrScan } from '../../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireDb,
@@ -42,7 +43,13 @@ export const onRequestPost = async (context: PagesContext<{ id: string }>): Prom
       channel?: string;
     }>(context.request);
 
-    const event = await recordQrScan(db, user.uid, context.params.id || '', body);
+    const event = await recordQrScan(
+      db,
+      user.uid,
+      context.params.id || '',
+      body,
+      getAuditMeta(context.request)
+    );
     if (!event) {
       return jsonResponse({ error: 'QR preset not found.' }, 404);
     }

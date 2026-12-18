@@ -1,5 +1,6 @@
 import type {
   ActivityEntry,
+  AdminAuditLogsResponse,
   AdminUserSummary,
   AppSettings,
   ClickDeviceType,
@@ -310,6 +311,35 @@ export async function resetAdminUserTotp(uid: string): Promise<AdminUserSummary>
     }
   );
   return res.user;
+}
+
+export async function fetchAdminAuditLogs(filters?: {
+  category?: string;
+  status?: string;
+  userId?: string;
+  search?: string;
+  limit?: number;
+}): Promise<AdminAuditLogsResponse> {
+  const params = new URLSearchParams();
+  if (filters?.category && filters.category !== 'all') {
+    params.set('category', filters.category);
+  }
+  if (filters?.status && filters.status !== 'all') {
+    params.set('status', filters.status);
+  }
+  if (filters?.userId && filters.userId !== 'all') {
+    params.set('userId', filters.userId);
+  }
+  if (filters?.search && filters.search.trim()) {
+    params.set('search', filters.search.trim());
+  }
+  if (typeof filters?.limit === 'number' && filters.limit > 0) {
+    params.set('limit', String(filters.limit));
+  }
+  const qs = params.toString();
+  return apiRequest<AdminAuditLogsResponse>(`/api/admin/logs${qs ? `?${qs}` : ''}`, {
+    method: 'GET',
+  });
 }
 
 export async function logoutSession(): Promise<void> {

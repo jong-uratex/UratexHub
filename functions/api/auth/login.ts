@@ -7,6 +7,7 @@ import {
   ValidationError,
 } from '../../../shared/suiteRepository';
 import {
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireReadyDb,
@@ -23,7 +24,7 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
       password?: unknown;
     }>(context.request);
 
-    const result = await authenticateWithPassword(db, body);
+    const result = await authenticateWithPassword(db, body, getAuditMeta(context.request));
 
     if (result.requiresTwoFactor) {
       const challengeToken = generateOpaqueToken(32);

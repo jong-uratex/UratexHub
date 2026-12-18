@@ -6,14 +6,17 @@ import {
   Loader2,
   RefreshCw,
   Save,
+  ScrollText,
   Search,
   Settings2,
   ShieldCheck,
   ShieldOff,
   Users,
 } from 'lucide-react';
+import { AdminLogsPanel } from '../components/AdminLogsPanel';
 import { COMPANY_ENTITIES } from '../constants/uratexDirectory';
 import {
+  fetchAdminAuditLogs,
   fetchAdminSettings,
   fetchAdminUsers,
   resetAdminUserTotp,
@@ -21,7 +24,13 @@ import {
   updateAdminUserRole,
   type AuthUser,
 } from '../services/suiteApiService';
-import type { AdminUserSummary, AppSettings, TotpPolicy, UserRole } from '../types/suite';
+import type {
+  AdminAuditLogsResponse,
+  AdminUserSummary,
+  AppSettings,
+  TotpPolicy,
+  UserRole,
+} from '../types/suite';
 
 interface AdminSettingsViewProps {
   currentUser: AuthUser;
@@ -73,7 +82,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   currentUser,
   onSettingsSaved,
 }) => {
-  const [activeTab, setActiveTab] = useState<'settings' | 'users'>('settings');
+  const [activeTab, setActiveTab] = useState<'settings' | 'users' | 'logs'>('settings');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -91,18 +100,40 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [updatingUid, setUpdatingUid] = useState<string | null>(null);
 
+  const [logsData, setLogsData] = useState<AdminAuditLogsResponse | null>(null);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+
+  const refreshLogs = useCallback(async () => {
+    setLogsLoading(true);
+    setLogsError(null);
+    try {
+      const report = await fetchAdminAuditLogs({ limit: 500 });
+      setLogsData(report);
+    } catch (err) {
+      setLogsError(
+        err instanceof Error ? err.message : 'Unable to load activity and event logs.'
+      );
+    } finally {
+      setLogsLoading(false);
+    }
+  }, []);
+
   const loadAdminData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
+    setLogsError(null);
     try {
-      const [settingsRes, usersRes] = await Promise.all([
+      const [settingsRes, usersRes, logsRes] = await Promise.all([
         fetchAdminSettings(),
         fetchAdminUsers(),
+        fetchAdminAuditLogs({ limit: 500 }),
       ]);
       setSettings(settingsRes.settings);
       setPreApprovedDraft(settingsRes.settings.preApprovedEmails.join('\n'));
       setEnvInfo(settingsRes.environment);
       setUsers(usersRes);
+      setLogsData(logsRes);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load Admin Settings.');
     } finally {
@@ -135,6 +166,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       setPreApprovedDraft(res.settings.preApprovedEmails.join('\n'));
       setStatusMsg('Application settings saved and applied across UratexHub.');
       await onSettingsSaved();
+      void refreshLogs();
       window.setTimeout(() => setStatusMsg(null), 4000);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save settings.');
@@ -151,6 +183,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       const updated = await updateAdminUserRole(target.uid, nextRole);
       setUsers((prev) => prev.map((u) => (u.uid === updated.uid ? updated : u)));
       setStatusMsg(`Updated ${updated.email} to ${updated.role.replace('_', ' ')}.`);
+      void refreshLogs();
       window.setTimeout(() => setStatusMsg(null), 3500);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to update user level.');
@@ -167,6 +200,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       const updated = await resetAdminUserTotp(target.uid);
       setUsers((prev) => prev.map((u) => (u.uid === updated.uid ? updated : u)));
       setStatusMsg(`Reset Google Authenticator 2FA for ${updated.email}.`);
+      void refreshLogs();
       window.setTimeout(() => setStatusMsg(null), 3500);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reset user 2FA.');
@@ -258,6 +292,26 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         >
           <Users className="w-3.5 h-3.5" />
           <span>Users &amp; User Levels ({users.length})</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'logs'}
+          onClick={() => {
+            setActiveTab('logs');
+            void refreshLogs();
+          }}
+          className={`px-4 py-2 text-xs font-semibold rounded-md transition-all inline-flex items-center gap-1.5 ${
+            activeTab === 'logs'
+              ? 'bg-white dark:bg-slate-900 text-[#0054A6] dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+          }`}
+        >
+          <ScrollText className="w-3.5 h-3.5" />
+          <span>
+            Activity &amp; Event Logs ({logsData?.totalStored ?? logsData?.summary.totalEvents ?? 0})
+          </span>
         </button>
       </div>
 
@@ -740,6 +794,16 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {activeTab === 'logs' && (
+        <AdminLogsPanel
+          data={logsData}
+          users={users}
+          loading={logsLoading}
+          error={logsError}
+          onRefresh={() => void refreshLogs()}
+        />
       )}
     </div>
   );

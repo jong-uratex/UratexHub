@@ -238,3 +238,28 @@ CREATE TABLE IF NOT EXISTS activity_logs (
 
 CREATE INDEX IF NOT EXISTS idx_activity_logs_user_created
   ON activity_logs (user_id, created_at DESC);
+
+-- 7. Organization-Wide Audit, Security, Auth & Tool Event Logs (Admin Settings)
+CREATE TABLE IF NOT EXISTS system_event_logs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT '',
+  actor_email TEXT NOT NULL DEFAULT '',
+  actor_username TEXT NOT NULL DEFAULT '',
+  actor_display_name TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL CHECK (category IN ('auth', 'security', 'admin', 'profile', 'card', 'qr', 'shortener', 'signature', 'logos', 'system')),
+  event_type TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'warning', 'failure')),
+  ip_or_geo TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_system_event_logs_created
+  ON system_event_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_system_event_logs_category_created
+  ON system_event_logs (category, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_system_event_logs_user_created
+  ON system_event_logs (user_id, created_at DESC);

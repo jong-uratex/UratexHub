@@ -321,3 +321,49 @@ export interface SignatureAnalyticsReport {
   recentEvents: SignatureGenerationEvent[];
 }
 
+export type AuditLogCategory =
+  | 'auth'
+  | 'security'
+  | 'admin'
+  | 'profile'
+  | 'card'
+  | 'qr'
+  | 'shortener'
+  | 'signature'
+  | 'logos'
+  | 'system';
+
+export type AuditLogStatus = 'success' | 'warning' | 'failure';
+
+export interface AuditLogEntry {
+  id: string;
+  userId: string;
+  actorEmail: string;
+  actorUsername: string;
+  actorDisplayName: string;
+  actorRole: UserRole | '';
+  category: AuditLogCategory;
+  eventType: string;
+  action: string;
+  detail: string;
+  status: AuditLogStatus;
+  ipOrGeo: string;
+  userAgent: string;
+  createdAt: string;
+}
+
+export interface AuditLogsSummary {
+  totalEvents: number;
+  uniqueUsers: number;
+  authSecurityEvents: number;
+  adminEvents: number;
+  toolEvents: number;
+  alertOrFailureEvents: number;
+  latestEventAt: string | null;
+}
+
+export interface AdminAuditLogsResponse {
+  summary: AuditLogsSummary;
+  logs: AuditLogEntry[];
+  totalStored: number;
+}

@@ -1,5 +1,11 @@
 import { deleteShortLink } from '../../../../shared/suiteRepository';
-import { authenticateRequest, jsonResponse, requireDb, type PagesContext } from '../../../_lib/cfContext';
+import {
+  authenticateRequest,
+  getAuditMeta,
+  jsonResponse,
+  requireDb,
+  type PagesContext,
+} from '../../../_lib/cfContext';
 
 export const onRequestDelete = async (context: PagesContext<{ id: string }>): Promise<Response> => {
   try {
@@ -7,7 +13,7 @@ export const onRequestDelete = async (context: PagesContext<{ id: string }>): Pr
     const user = await authenticateRequest(context.request, db);
     if (!user) return jsonResponse({ error: 'Unauthorized' }, 401);
 
-    await deleteShortLink(db, user.uid, context.params.id || '');
+    await deleteShortLink(db, user.uid, context.params.id || '', getAuditMeta(context.request));
     return jsonResponse({ ok: true });
   } catch (err: unknown) {
     return jsonResponse(

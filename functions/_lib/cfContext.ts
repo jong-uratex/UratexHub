@@ -81,6 +81,12 @@ export async function parseJsonBody<T = Record<string, unknown>>(request: Reques
   }
 }
 
+import { extractAuditRequestMeta, type AuditRequestMeta } from '../../shared/auditLogs';
+
+export function getAuditMeta(request: Request): AuditRequestMeta {
+  return extractAuditRequestMeta((name) => request.headers.get(name));
+}
+
 export function getRequestOrigin(request: Request, env?: CloudflareEnv): string {
   if (env?.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())) {
     return env.APP_URL.trim().replace(/\/+$/, '');

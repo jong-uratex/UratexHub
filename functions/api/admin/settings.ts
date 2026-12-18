@@ -6,6 +6,7 @@ import {
 } from '../../../shared/suiteRepository';
 import {
   authenticateRequest,
+  getAuditMeta,
   isAdminAuthorized,
   jsonResponse,
   parseJsonBody,
@@ -53,7 +54,7 @@ export const onRequestPut = async (context: PagesContext): Promise<Response> => 
     }
 
     const body = await parseJsonBody<Partial<AppSettings>>(context.request);
-    const settings = await updateAppSettings(db, user, body);
+    const settings = await updateAppSettings(db, user, body, getAuditMeta(context.request));
     return jsonResponse({ settings }, 200);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {

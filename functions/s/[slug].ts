@@ -1,6 +1,6 @@
 import { classifyRequestContext } from '../../shared/shortenerLogic';
 import { resolveAndTrackShortSlug } from '../../shared/suiteRepository';
-import { requireDb, type PagesContext } from '../_lib/cfContext';
+import { getAuditMeta, requireDb, type PagesContext } from '../_lib/cfContext';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -22,7 +22,12 @@ export const onRequestGet = async (context: PagesContext<{ slug: string }>): Pro
       rawSlug = rawParam;
     }
     const clientCtx = classifyRequestContext((name) => context.request.headers.get(name));
-    const resolved = await resolveAndTrackShortSlug(db, rawSlug, clientCtx);
+    const resolved = await resolveAndTrackShortSlug(
+      db,
+      rawSlug,
+      clientCtx,
+      getAuditMeta(context.request)
+    );
 
     if (!resolved) {
       const origin = new URL(context.request.url).origin;

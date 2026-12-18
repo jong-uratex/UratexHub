@@ -6,6 +6,7 @@ import {
   ValidationError,
 } from '../../../shared/suiteRepository';
 import {
+  getAuditMeta,
   jsonResponse,
   parseJsonBody,
   requireReadyDb,
@@ -22,7 +23,7 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
       displayName?: unknown;
     }>(context.request);
 
-    const user = await registerUserWithPassword(db, body);
+    const user = await registerUserWithPassword(db, body, fetch, getAuditMeta(context.request));
     const sessionToken = generateOpaqueToken(32);
     const tokenHash = await sha256Hex(sessionToken);
     await createSession(db, user.uid, tokenHash, 7);
