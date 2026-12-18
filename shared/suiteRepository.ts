@@ -16,7 +16,6 @@ import type {
   ShortenedLinkItem,
   ShortLinkClickEvent,
   SignatureAnalyticsReport,
-  SignatureBreakdownItem,
   SignatureGenerationEvent,
   SignatureProfile,
   SuiteMetrics,
@@ -64,6 +63,10 @@ export const VALID_TOTP_POLICIES: TotpPolicy[] = ['optional', 'admins_required',
 
 export function isAdminRole(role: UserRole): boolean {
   return role === 'super_admin' || role === 'admin';
+}
+
+export function canViewSignatureAnalytics(role: UserRole): boolean {
+  return role === 'super_admin' || role === 'admin' || role === 'manager';
 }
 
 export function normalizeRole(raw: unknown, email?: string): UserRole {
@@ -2812,9 +2815,13 @@ export async function getSignatureAnalyticsReport(
   db: SqlDatabase,
   actor: AuthUserRecord
 ): Promise<SignatureAnalyticsReport> {
-  await ensureSchemaUpgraded(db);
+  if (!canViewSignatureAnalytics(actor.role)) {
+    throw new ForbiddenError(
+      'Email signature analytics is restricted to Super Admin, Admin, and Manager accounts.'
+    );
+  }
 
-  const isAdmin = isAdminRole(actor.role);
+  await ensureSchemaUpgraded(db);
 
   const allRes = await db
     .prepare(
@@ -2831,26 +2838,6 @@ export async function getSignatureAnalyticsReport(
     .all<Record<string, unknown>>();
 
   const allEvents = (allRes.results || []).map(mapSignatureGenerationRow);
-  const orgReport = aggregateSignatureAnalytics(allEvents, { scope: 'organization' });
-
-  if (isAdmin) {
-    return orgReport;
-  }
-
-  // Regular employees & managers see org-wide adoption counts & location breakdown (no PII) plus their own signature records
-  const personalEvents = allEvents.filter((evt) => evt.userId === actor.uid);
-  const orgByLocationSafe: SignatureBreakdownItem[] = orgReport.byLocation.map((loc) => ({
-    label: loc.label,
-    officeLocation: loc.officeLocation,
-    uniquePeople: loc.uniquePeople,
-    totalGenerations: loc.totalGenerations,
-  }));
-
-  return aggregateSignatureAnalytics(personalEvents, {
-    scope: 'personal',
-    orgTotalGenerations: orgReport.summary.totalGenerations,
-    orgUniquePeople: orgReport.summary.uniquePeople,
-    orgByLocation: orgByLocationSafe,
-  });
+  return aggregateSignatureAnalytics(allEvents, { scope: 'organization' });
 }
 

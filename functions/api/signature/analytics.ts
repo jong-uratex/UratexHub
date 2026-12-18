@@ -1,4 +1,4 @@
-import { getSignatureAnalyticsReport } from '../../../shared/suiteRepository';
+import { ForbiddenError, getSignatureAnalyticsReport } from '../../../shared/suiteRepository';
 import {
   authenticateRequest,
   jsonResponse,
@@ -15,6 +15,9 @@ export const onRequestGet = async (context: PagesContext): Promise<Response> => 
     const report = await getSignatureAnalyticsReport(db, user);
     return jsonResponse(report);
   } catch (err: unknown) {
+    if (err instanceof ForbiddenError) {
+      return jsonResponse({ error: err.message }, 403);
+    }
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Failed to load signature analytics.' },
       500

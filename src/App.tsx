@@ -624,6 +624,9 @@ function SuiteAppContent() {
       {effectiveTool === 'signature' && (
         <EmailSignatureView
           profile={signatureProfile}
+          canViewAnalytics={
+            user.role === 'super_admin' || user.role === 'admin' || user.role === 'manager'
+          }
           onSaveProfile={handleSaveSignatureProfile}
           onExported={(action, detail) =>
             recordToolActivity('signature', 'signaturesCreated', action, detail)

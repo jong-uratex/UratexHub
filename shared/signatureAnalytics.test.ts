@@ -9,9 +9,11 @@ import {
   deriveBranchLabel,
 } from './signatureAnalytics';
 import {
+  ForbiddenError,
   getSignatureAnalyticsReport,
   recordSignatureGeneration,
   registerUserWithPassword,
+  updateUserRole,
 } from './suiteRepository';
 
 const SCHEMA_SQL = fs.readFileSync(path.join(process.cwd(), 'schema.sql'), 'utf8');
@@ -111,7 +113,7 @@ test('aggregateSignatureAnalytics groups unique people, locations, departments, 
   assert.equal(report.people[1].generationCount, 2);
 });
 
-test('SQLite repository persists signature generations and enforces organization vs personal analytics scope', async () => {
+test('SQLite repository allows Super Admin, Admin, and Manager while blocking Employee from signature analytics', async () => {
   const db = new NodeSqliteD1Adapter(':memory:', SCHEMA_SQL);
   try {
     const superAdmin = await registerUserWithPassword(db, {
@@ -120,6 +122,15 @@ test('SQLite repository persists signature generations and enforces organization
       displayName: 'Jenor Ricafort',
       password: 'Password!123',
     });
+
+    const manager = await registerUserWithPassword(db, {
+      username: 'carlos.manager',
+      email: 'carlos.manager@uratex.com.ph',
+      displayName: 'Carlos Manager',
+      password: 'Password!123',
+    });
+    await updateUserRole(db, superAdmin, manager.uid, 'manager');
+    const managerUser = { ...manager, role: 'manager' as const };
 
     const employee = await registerUserWithPassword(db, {
       username: 'ana.reyes',
@@ -155,20 +166,21 @@ test('SQLite repository persists signature generations and enforces organization
       branchLabel: 'Cebu',
     });
 
-    const adminReport = await getSignatureAnalyticsReport(db, superAdmin);
-    assert.equal(adminReport.scope, 'organization');
-    assert.equal(adminReport.summary.orgUniquePeople, 2);
-    assert.equal(adminReport.summary.orgTotalGenerations, 2);
-    assert.equal(adminReport.people.length, 2);
-    assert.ok(adminReport.byLocation.some((b) => b.label === 'Cebu'));
+    const superAdminReport = await getSignatureAnalyticsReport(db, superAdmin);
+    assert.equal(superAdminReport.scope, 'organization');
+    assert.equal(superAdminReport.summary.orgUniquePeople, 2);
+    assert.equal(superAdminReport.people.length, 2);
 
-    const employeeReport = await getSignatureAnalyticsReport(db, employee);
-    assert.equal(employeeReport.scope, 'personal');
-    assert.equal(employeeReport.summary.orgUniquePeople, 2);
-    assert.equal(employeeReport.summary.orgTotalGenerations, 2);
-    assert.equal(employeeReport.people.length, 1);
-    assert.equal(employeeReport.people[0].fullName, 'Ana Reyes');
-    assert.equal(employeeReport.byLocation.length, 2);
+    const managerReport = await getSignatureAnalyticsReport(db, managerUser);
+    assert.equal(managerReport.scope, 'organization');
+    assert.equal(managerReport.summary.orgUniquePeople, 2);
+    assert.equal(managerReport.people.length, 2);
+    assert.ok(managerReport.byLocation.some((b) => b.label === 'Cebu'));
+
+    await assert.rejects(
+      () => getSignatureAnalyticsReport(db, employee),
+      ForbiddenError
+    );
   } finally {
     db.close();
   }

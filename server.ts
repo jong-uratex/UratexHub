@@ -604,6 +604,10 @@ async function startServer() {
       const report = await getSignatureAnalyticsReport(db, user);
       res.set('Cache-Control', 'no-store').json(report);
     } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load signature analytics.',
       });
