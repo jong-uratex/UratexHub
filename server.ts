@@ -42,6 +42,7 @@ import {
   getPublicAppConfig,
   getPublicCardBySlug,
   getSessionUser,
+  getSignatureAnalyticsReport,
   incrementMetric,
   InvalidCredentialsError,
   isAdminRole,
@@ -51,6 +52,7 @@ import {
   loadWorkspace,
   recordQrScan,
   recordShortLinkClick,
+  recordSignatureGeneration,
   registerUserWithPassword,
   resolveAndTrackShortSlug,
   saveEmployeeProfile,
@@ -63,6 +65,7 @@ import {
   ValidationError,
   verifyTotpChallengeAndLogin,
   type AuthUserRecord,
+  type RecordSignatureGenerationInput,
 } from './shared/suiteRepository';
 
 dotenv.config();
@@ -562,6 +565,47 @@ async function startServer() {
     } catch (err: unknown) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to save signature profile.',
+      });
+    }
+  });
+
+  app.post('/api/signature/generations', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const clientCtx = classifyRequestContext((name) => {
+        const val = req.headers[name.toLowerCase()];
+        return Array.isArray(val) ? val[0] : val || null;
+      });
+      const event = await recordSignatureGeneration(
+        db,
+        user,
+        (req.body || {}) as RecordSignatureGenerationInput,
+        clientCtx
+      );
+      res.status(201).json({ event });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to record signature generation.',
+      });
+    }
+  });
+
+  app.get('/api/signature/analytics', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const report = await getSignatureAnalyticsReport(db, user);
+      res.set('Cache-Control', 'no-store').json(report);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load signature analytics.',
       });
     }
   });

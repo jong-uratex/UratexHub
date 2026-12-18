@@ -15,6 +15,9 @@ import type {
   SavedQrItem,
   ShortenedLinkItem,
   ShortLinkClickEvent,
+  SignatureAnalyticsReport,
+  SignatureBreakdownItem,
+  SignatureGenerationEvent,
   SignatureProfile,
   SuiteMetrics,
   TotpPolicy,
@@ -48,6 +51,11 @@ import {
   matchAndConsumeBackupCode,
   verifyTotpCode,
 } from './totp';
+import {
+  aggregateSignatureAnalytics,
+  buildGeoLocationLabel,
+  deriveBranchLabel,
+} from './signatureAnalytics';
 import { isYourlsUrl } from './yourlsClient';
 
 export const SUPER_ADMIN_EMAIL = 'jenor.ricafort@uratex.com.ph';
@@ -1885,6 +1893,99 @@ export async function ensureSchemaUpgraded(db: SqlDatabase): Promise<void> {
     )
     .run();
 
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS signature_generations (
+         id TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL,
+         full_name TEXT NOT NULL DEFAULT '',
+         job_title TEXT NOT NULL DEFAULT '',
+         department TEXT NOT NULL DEFAULT '',
+         contact_number TEXT NOT NULL DEFAULT '',
+         email TEXT NOT NULL DEFAULT '',
+         company TEXT NOT NULL DEFAULT 'MULTIFLEX RNC PHILS., INC.',
+         office_location TEXT NOT NULL DEFAULT '',
+         branch_label TEXT NOT NULL DEFAULT '',
+         geo_location TEXT NOT NULL DEFAULT '',
+         source_action TEXT NOT NULL DEFAULT 'copy_signature',
+         generated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+       )`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_signature_generations_user_time
+       ON signature_generations (user_id, generated_at DESC)`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_signature_generations_time
+       ON signature_generations (generated_at DESC)`
+    )
+    .run();
+
+  // One-time safe backfill for users who generated email signatures before signature_generations existed
+  try {
+    const existingGenCount = await db
+      .prepare(`SELECT COUNT(*) AS total FROM signature_generations`)
+      .first<{ total: number }>();
+
+    if (Number(existingGenCount?.total ?? 0) === 0) {
+      const priorRows = await db
+        .prepare(
+          `SELECT al.id AS act_id, al.user_id AS user_id, al.created_at AS created_at,
+                  u.display_name AS u_name, u.username AS u_username, u.email AS u_email,
+                  sp.full_name AS sp_name, sp.job_title AS sp_job, sp.department AS sp_dept,
+                  sp.contact_number AS sp_phone, sp.email AS sp_email, sp.company AS sp_company, sp.address AS sp_addr,
+                  ep.full_name AS ep_name, ep.job_title AS ep_job, ep.department AS ep_dept,
+                  ep.mobile_phone AS ep_phone, ep.email AS ep_email, ep.company AS ep_company, ep.office_location AS ep_addr
+           FROM activity_logs al
+           INNER JOIN users u ON u.id = al.user_id
+           LEFT JOIN signature_profiles sp ON sp.user_id = al.user_id
+           LEFT JOIN employee_profiles ep ON ep.user_id = al.user_id
+           WHERE al.tool = 'signature'
+           ORDER BY al.created_at DESC
+           LIMIT 500`
+        )
+        .all<Record<string, unknown>>();
+
+      for (const row of priorRows.results || []) {
+        const officeLoc = String(row.sp_addr || row.ep_addr || DEFAULT_ADDRESS);
+        const branchLabel = deriveBranchLabel(officeLoc);
+        const fullName = String(
+          row.sp_name || row.ep_name || row.u_name || row.u_username || 'Uratex Employee'
+        );
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO signature_generations (
+               id, user_id, full_name, job_title, department, contact_number, email,
+               company, office_location, branch_label, geo_location, source_action, generated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'historical_backfill', ?)`
+          )
+          .bind(
+            `sig-bf-${String(row.act_id)}`,
+            String(row.user_id),
+            fullName.slice(0, 120),
+            String(row.sp_job || row.ep_job || '').slice(0, 120),
+            String(row.sp_dept || row.ep_dept || '').slice(0, 120),
+            String(row.sp_phone || row.ep_phone || '').slice(0, 64),
+            String(row.sp_email || row.ep_email || row.u_email || '').slice(0, 254),
+            String(row.sp_company || row.ep_company || DEFAULT_COMPANY).slice(0, 160),
+            officeLoc.slice(0, 300),
+            branchLabel.slice(0, 80),
+            String(row.created_at || new Date().toISOString())
+          )
+          .run();
+      }
+    }
+  } catch {
+    // Ignore if activity_logs does not exist yet on fresh DB initialization
+  }
+
   // Guarantee jenor.ricafort@uratex.com.ph is always Super Admin
   await db
     .prepare(
@@ -2573,3 +2674,183 @@ export async function adminResetUserTotp(
 
   return toAdminUserSummary({ ...target, totpEnabled: 0 });
 }
+
+// ============================================================================
+// Email Signature Generation Tracking & Analytics
+// ============================================================================
+
+export interface RecordSignatureGenerationInput {
+  fullName?: unknown;
+  jobTitle?: unknown;
+  department?: unknown;
+  contactNumber?: unknown;
+  email?: unknown;
+  company?: unknown;
+  address?: unknown;
+  officeLocation?: unknown;
+  branchLabel?: unknown;
+  sourceAction?: unknown;
+}
+
+function mapSignatureGenerationRow(row: Record<string, unknown>): SignatureGenerationEvent {
+  const accountEmail = String(row.accountEmail || '').trim().toLowerCase();
+  const officeLocation = String(row.officeLocation || '');
+  const branchLabel = deriveBranchLabel(officeLocation, String(row.branchLabel || ''));
+  return {
+    id: String(row.id),
+    userId: String(row.userId),
+    accountEmail,
+    accountDisplayName: String(row.accountDisplayName || ''),
+    userRole: normalizeRole(row.userRole, accountEmail),
+    fullName: String(row.fullName || ''),
+    jobTitle: String(row.jobTitle || ''),
+    department: String(row.department || ''),
+    contactNumber: String(row.contactNumber || ''),
+    signatureEmail: String(row.signatureEmail || accountEmail),
+    company: String(row.company || DEFAULT_COMPANY),
+    officeLocation,
+    branchLabel,
+    geoLocation: String(row.geoLocation || ''),
+    sourceAction: String(row.sourceAction || 'copy_signature'),
+    generatedAt: String(row.generatedAt || new Date().toISOString()),
+  };
+}
+
+export async function recordSignatureGeneration(
+  db: SqlDatabase,
+  user: AuthUserRecord,
+  input: RecordSignatureGenerationInput,
+  clientContext?: Partial<RequestClientContext>
+): Promise<SignatureGenerationEvent> {
+  await ensureSchemaUpgraded(db);
+
+  const id = makeId('sig');
+  const now = new Date().toISOString();
+  const fullName =
+    typeof input.fullName === 'string' && input.fullName.trim()
+      ? input.fullName.trim().slice(0, 120)
+      : (user.displayName || user.username || user.email).slice(0, 120);
+  const jobTitle =
+    typeof input.jobTitle === 'string' ? input.jobTitle.trim().slice(0, 120) : '';
+  const department =
+    typeof input.department === 'string' ? input.department.trim().slice(0, 120) : '';
+  const contactNumber =
+    typeof input.contactNumber === 'string' ? input.contactNumber.trim().slice(0, 64) : '';
+  const signatureEmail =
+    typeof input.email === 'string' && input.email.trim()
+      ? input.email.trim().slice(0, 254)
+      : user.email;
+  const company =
+    typeof input.company === 'string' && input.company.trim()
+      ? input.company.trim().slice(0, 160)
+      : DEFAULT_COMPANY;
+  const rawAddress =
+    typeof input.officeLocation === 'string' && input.officeLocation.trim()
+      ? input.officeLocation.trim()
+      : typeof input.address === 'string' && input.address.trim()
+        ? input.address.trim()
+        : DEFAULT_ADDRESS;
+  const officeLocation = rawAddress.slice(0, 300);
+  const explicitBranch = typeof input.branchLabel === 'string' ? input.branchLabel : undefined;
+  const branchLabel = deriveBranchLabel(officeLocation, explicitBranch);
+  const geoLocation = buildGeoLocationLabel({
+    city: clientContext?.city,
+    region: clientContext?.region,
+    country: clientContext?.country,
+  });
+  const sourceAction =
+    typeof input.sourceAction === 'string' && input.sourceAction.trim()
+      ? input.sourceAction.trim().slice(0, 48)
+      : 'copy_signature';
+
+  await db
+    .prepare(
+      `INSERT INTO signature_generations (
+         id, user_id, full_name, job_title, department, contact_number, email,
+         company, office_location, branch_label, geo_location, source_action, generated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      user.uid,
+      fullName,
+      jobTitle,
+      department,
+      contactNumber,
+      signatureEmail,
+      company,
+      officeLocation,
+      branchLabel,
+      geoLocation,
+      sourceAction,
+      now
+    )
+    .run();
+
+  return {
+    id,
+    userId: user.uid,
+    accountEmail: user.email,
+    accountDisplayName: user.displayName,
+    userRole: user.role,
+    fullName,
+    jobTitle,
+    department,
+    contactNumber,
+    signatureEmail,
+    company,
+    officeLocation,
+    branchLabel,
+    geoLocation,
+    sourceAction,
+    generatedAt: now,
+  };
+}
+
+export async function getSignatureAnalyticsReport(
+  db: SqlDatabase,
+  actor: AuthUserRecord
+): Promise<SignatureAnalyticsReport> {
+  await ensureSchemaUpgraded(db);
+
+  const isAdmin = isAdminRole(actor.role);
+
+  const allRes = await db
+    .prepare(
+      `SELECT sg.id, sg.user_id AS userId, u.email AS accountEmail, u.display_name AS accountDisplayName,
+              u.role AS userRole, sg.full_name AS fullName, sg.job_title AS jobTitle,
+              sg.department, sg.contact_number AS contactNumber, sg.email AS signatureEmail,
+              sg.company, sg.office_location AS officeLocation, sg.branch_label AS branchLabel,
+              sg.geo_location AS geoLocation, sg.source_action AS sourceAction, sg.generated_at AS generatedAt
+       FROM signature_generations sg
+       INNER JOIN users u ON u.id = sg.user_id
+       ORDER BY sg.generated_at DESC
+       LIMIT 1000`
+    )
+    .all<Record<string, unknown>>();
+
+  const allEvents = (allRes.results || []).map(mapSignatureGenerationRow);
+  const orgReport = aggregateSignatureAnalytics(allEvents, { scope: 'organization' });
+
+  if (isAdmin) {
+    return orgReport;
+  }
+
+  // Regular employees & managers see org-wide adoption counts & location breakdown (no PII) plus their own signature records
+  const personalEvents = allEvents.filter((evt) => evt.userId === actor.uid);
+  const orgByLocationSafe: SignatureBreakdownItem[] = orgReport.byLocation.map((loc) => ({
+    label: loc.label,
+    officeLocation: loc.officeLocation,
+    uniquePeople: loc.uniquePeople,
+    totalGenerations: loc.totalGenerations,
+  }));
+
+  return aggregateSignatureAnalytics(personalEvents, {
+    scope: 'personal',
+    orgTotalGenerations: orgReport.summary.totalGenerations,
+    orgUniquePeople: orgReport.summary.uniquePeople,
+    orgByLocation: orgByLocationSafe,
+  });
+}
+

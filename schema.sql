@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS employee_profiles (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_profiles_card_slug
   ON employee_profiles (card_slug COLLATE NOCASE);
 
--- 3. Saved Email Signature Generator Profiles
+-- 3. Saved Email Signature Generator Profiles & Generation Analytics
 CREATE TABLE IF NOT EXISTS signature_profiles (
   user_id TEXT PRIMARY KEY,
   full_name TEXT NOT NULL DEFAULT '',
@@ -106,6 +106,28 @@ CREATE TABLE IF NOT EXISTS signature_profiles (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS signature_generations (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  full_name TEXT NOT NULL DEFAULT '',
+  job_title TEXT NOT NULL DEFAULT '',
+  department TEXT NOT NULL DEFAULT '',
+  contact_number TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  company TEXT NOT NULL DEFAULT 'MULTIFLEX RNC PHILS., INC.',
+  office_location TEXT NOT NULL DEFAULT '',
+  branch_label TEXT NOT NULL DEFAULT '',
+  geo_location TEXT NOT NULL DEFAULT '',
+  source_action TEXT NOT NULL DEFAULT 'copy_signature',
+  generated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_signature_generations_user_time
+  ON signature_generations (user_id, generated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_signature_generations_time
+  ON signature_generations (generated_at DESC);
 
 -- 4. Original Self-Hosted URL Shortener (`/s/<slug>`) & Click Geo/Device Analytics
 CREATE TABLE IF NOT EXISTS short_links (

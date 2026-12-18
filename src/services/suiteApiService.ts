@@ -12,6 +12,8 @@ import type {
   SavedQrItem,
   ShortenedLinkItem,
   ShortLinkClickEvent,
+  SignatureAnalyticsReport,
+  SignatureGenerationEvent,
   SignatureProfile,
   SuiteMetrics,
   UserRole,
@@ -363,6 +365,25 @@ export async function saveSignatureProfileDoc(
   return apiRequest<SignatureProfile>('/api/signature', {
     method: 'PUT',
     body: JSON.stringify(profile),
+  });
+}
+
+export async function recordSignatureGenerationDoc(
+  payload: SignatureProfile & { branchLabel?: string; sourceAction?: string }
+): Promise<SignatureGenerationEvent> {
+  const res = await apiRequest<{ event: SignatureGenerationEvent }>(
+    '/api/signature/generations',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.event;
+}
+
+export async function fetchSignatureAnalyticsReport(): Promise<SignatureAnalyticsReport> {
+  return apiRequest<SignatureAnalyticsReport>('/api/signature/analytics', {
+    method: 'GET',
   });
 }
 

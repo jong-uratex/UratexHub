@@ -255,3 +255,69 @@ export interface ActivityEntry {
   detail: string;
   timestamp: string;
 }
+
+export interface SignatureGenerationEvent {
+  id: string;
+  userId: string;
+  accountEmail: string;
+  accountDisplayName: string;
+  userRole: UserRole;
+  fullName: string;
+  jobTitle: string;
+  department: string;
+  contactNumber: string;
+  signatureEmail: string;
+  company: string;
+  officeLocation: string;
+  branchLabel: string;
+  geoLocation: string;
+  sourceAction: string;
+  generatedAt: string;
+}
+
+export interface SignaturePersonSummary {
+  key: string;
+  userId: string;
+  accountEmail: string;
+  accountDisplayName: string;
+  userRole: UserRole;
+  fullName: string;
+  jobTitle: string;
+  department: string;
+  contactNumber: string;
+  signatureEmail: string;
+  company: string;
+  officeLocation: string;
+  branchLabel: string;
+  geoLocation: string;
+  generationCount: number;
+  firstGeneratedAt: string;
+  lastGeneratedAt: string;
+}
+
+export interface SignatureBreakdownItem {
+  label: string;
+  officeLocation?: string;
+  uniquePeople: number;
+  totalGenerations: number;
+}
+
+export interface SignatureAnalyticsReport {
+  scope: 'organization' | 'personal';
+  summary: {
+    totalGenerations: number;
+    uniquePeople: number;
+    uniqueBranches: number;
+    uniqueDepartments: number;
+    topBranch: string;
+    lastGeneratedAt: string | null;
+    orgTotalGenerations: number;
+    orgUniquePeople: number;
+  };
+  people: SignaturePersonSummary[];
+  byLocation: SignatureBreakdownItem[];
+  byDepartment: SignatureBreakdownItem[];
+  byCompany: SignatureBreakdownItem[];
+  recentEvents: SignatureGenerationEvent[];
+}
+

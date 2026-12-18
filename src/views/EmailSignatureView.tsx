@@ -1,13 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   Copy,
   Check,
+  FileSignature,
   RotateCcw,
   Save,
 } from 'lucide-react';
 import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../constants/uratexDirectory';
-import { SignatureProfile } from '../types/suite';
+import {
+  fetchSignatureAnalyticsReport,
+  recordSignatureGenerationDoc,
+} from '../services/suiteApiService';
+import type { SignatureAnalyticsReport, SignatureProfile } from '../types/suite';
 import { DEFAULT_SIGNATURE_PROFILE } from '../utils/storage';
+import { SignatureAnalyticsPanel } from '../components/SignatureAnalyticsPanel';
 
 interface EmailSignatureViewProps {
   profile: SignatureProfile;
@@ -171,12 +178,38 @@ export const EmailSignatureView: React.FC<EmailSignatureViewProps> = ({
     });
   }, [initialProfile]);
 
+  const [activeTab, setActiveTab] = useState<'builder' | 'analytics'>('builder');
+  const [analyticsReport, setAnalyticsReport] = useState<SignatureAnalyticsReport | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+
   const [copying, setCopying] = useState(false);
   const [copiedRich, setCopiedRich] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const previewRef = useRef<HTMLDivElement | null>(null);
+
+  const loadAnalytics = async () => {
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
+    try {
+      const report = await fetchSignatureAnalyticsReport();
+      setAnalyticsReport(report);
+    } catch (err) {
+      setAnalyticsError(
+        err instanceof Error ? err.message : 'Unable to load signature analytics.'
+      );
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'analytics') {
+      void loadAnalytics();
+    }
+  }, [activeTab]);
 
   const resolved = useMemo(
     () => ({
@@ -228,6 +261,25 @@ export const EmailSignatureView: React.FC<EmailSignatureViewProps> = ({
       const selectedBranch =
         OFFICE_ADDRESSES.find((a) => a.value === form.address)?.label || form.address;
       onExported(`Copied Email Signature (${resolved.name})`, `${resolved.company} · ${selectedBranch}`);
+      void recordSignatureGenerationDoc({
+        fullName: form.fullName.trim() || resolved.name,
+        jobTitle: form.jobTitle.trim(),
+        department: form.department.trim(),
+        contactNumber: form.contactNumber.trim(),
+        email: form.email.trim() || resolved.email,
+        company: resolved.company,
+        address: resolved.address,
+        branchLabel: selectedBranch,
+        sourceAction: 'copy_signature',
+      })
+        .then(() => {
+          if (analyticsReport) {
+            void loadAnalytics();
+          }
+        })
+        .catch(() => {
+          // Non-blocking telemetry
+        });
       setCopiedRich(true);
       triggerToast('Signature copied! Paste it into Gmail → Settings → Signature.');
       window.setTimeout(() => setCopiedRich(false), 2200);
@@ -261,27 +313,78 @@ export const EmailSignatureView: React.FC<EmailSignatureViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleSaveOnly}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#dee2e6] dark:border-slate-700 bg-white dark:bg-[#161b22] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            role="tablist"
+            aria-label="Email signature sections"
+            className="inline-flex p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80 border border-[#dee2e6] dark:border-slate-700"
           >
-            {savedFlag ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Saved</span>
-              </>
-            ) : (
-              <>
-                <Save className="w-3.5 h-3.5" />
-                <span>Save Profile</span>
-              </>
-            )}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'builder'}
+              onClick={() => setActiveTab('builder')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-all inline-flex items-center gap-1.5 ${
+                activeTab === 'builder'
+                  ? 'bg-white dark:bg-slate-900 text-[#24388d] dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <FileSignature className="w-3.5 h-3.5" />
+              <span>Signature Builder</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'analytics'}
+              onClick={() => setActiveTab('analytics')}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md transition-all inline-flex items-center gap-1.5 ${
+                activeTab === 'analytics'
+                  ? 'bg-white dark:bg-slate-900 text-[#24388d] dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span>Analytics</span>
+              {analyticsReport && (
+                <span className="px-1.5 py-0.2 text-[10px] rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
+                  {analyticsReport.summary.orgUniquePeople}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {activeTab === 'builder' && (
+            <button
+              type="button"
+              onClick={handleSaveOnly}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#dee2e6] dark:border-slate-700 bg-white dark:bg-[#161b22] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {savedFlag ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Saved</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save Profile</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
+      {activeTab === 'analytics' ? (
+        <SignatureAnalyticsPanel
+          report={analyticsReport}
+          loading={analyticsLoading}
+          error={analyticsError}
+          onRefresh={() => void loadAnalytics()}
+        />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Instructions + User Information (4 cols) */}
         <div className="lg:col-span-4 space-y-5">
@@ -856,6 +959,7 @@ export const EmailSignatureView: React.FC<EmailSignatureViewProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };
