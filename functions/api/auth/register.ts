@@ -5,11 +5,16 @@ import {
   registerUserWithPassword,
   ValidationError,
 } from '../../../shared/suiteRepository';
-import { jsonResponse, parseJsonBody, requireDb, type PagesContext } from '../../_lib/cfContext';
+import {
+  jsonResponse,
+  parseJsonBody,
+  requireReadyDb,
+  type PagesContext,
+} from '../../_lib/cfContext';
 
 export const onRequestPost = async (context: PagesContext): Promise<Response> => {
   try {
-    const db = requireDb(context.env);
+    const db = await requireReadyDb(context.env);
     const body = await parseJsonBody<{
       username?: unknown;
       email?: unknown;

@@ -1,4 +1,71 @@
-export type ToolId = 'overview' | 'profile' | 'card' | 'qr' | 'shortener' | 'signature' | 'logos';
+export type ToolId =
+  | 'overview'
+  | 'profile'
+  | 'card'
+  | 'qr'
+  | 'shortener'
+  | 'signature'
+  | 'logos'
+  | 'admin';
+
+export type UserRole = 'super_admin' | 'admin' | 'manager' | 'employee';
+
+export type TotpPolicy = 'optional' | 'admins_required' | 'all_required';
+
+export interface AppSettings {
+  portalName: string;
+  portalSubtitle: string;
+  maintenanceNotice: string;
+  allowRegistration: boolean;
+  enforceMxValidation: boolean;
+  requirePreApprovedEmails: boolean;
+  preApprovedEmails: string[];
+  totpPolicy: TotpPolicy;
+  defaultCompany: string;
+  defaultWebsite: string;
+  urlShortenerProviderDefault: 'yourls' | 'portable';
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface PublicAppConfig {
+  portalName: string;
+  portalSubtitle: string;
+  maintenanceNotice: string;
+  allowRegistration: boolean;
+  requirePreApprovedEmails: boolean;
+  totpPolicy: TotpPolicy;
+  requiredEmailDomain: string;
+  defaultCompany: string;
+  defaultWebsite: string;
+  urlShortenerProviderDefault: 'yourls' | 'portable';
+  yourlsConfigured?: boolean;
+}
+
+export interface AdminUserSummary {
+  uid: string;
+  username: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  totpEnabled: boolean;
+  createdAt: string;
+  lastLoginAt: string;
+  isSuperAdminProtected: boolean;
+}
+
+export interface EmailValidationResult {
+  ok: boolean;
+  email: string;
+  validFormat: boolean;
+  domainAllowed: boolean;
+  mxChecked: boolean;
+  mxValid: boolean;
+  mxHosts: string[];
+  alreadyRegistered: boolean;
+  preApprovedAllowed: boolean;
+  message: string;
+}
 
 export type QrPayloadType = 'url' | 'text' | 'wifi' | 'vcard' | 'email';
 
@@ -183,7 +250,7 @@ export interface SuiteMetrics {
 
 export interface ActivityEntry {
   id: string;
-  tool: Exclude<ToolId, 'overview'>;
+  tool: Exclude<ToolId, 'overview' | 'admin'>;
   action: string;
   detail: string;
   timestamp: string;

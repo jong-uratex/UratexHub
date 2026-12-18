@@ -4,10 +4,11 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ExternalLink, ArrowLeft, Loader2 } from 'lucide-react';
+import { ExternalLink, ArrowLeft, Loader2, LogOut, ShieldAlert } from 'lucide-react';
 import { AdminLayout } from './components/AdminLayout';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthGate } from './components/AuthGate';
+import { TotpEnrollmentCard } from './components/TotpEnrollmentCard';
 import { UratexBrandMark } from './components/UratexBrandMark';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { OverviewView } from './views/OverviewView';
@@ -18,6 +19,7 @@ import { QrGeneratorView } from './views/QrGeneratorView';
 import { UrlShortenerView } from './views/UrlShortenerView';
 import { EmailSignatureView } from './views/EmailSignatureView';
 import { LogoDownloaderView } from './views/LogoDownloaderView';
+import { AdminSettingsView } from './views/AdminSettingsView';
 import {
   ActivityEntry,
   EmployeeProfile,
@@ -99,8 +101,14 @@ function SuiteAppContent() {
     user,
     signingIn,
     authError,
+    pendingChallenge,
+    publicConfig,
+    refreshPublicConfig,
     signInWithPassword,
+    verifyTwoFactorCode,
+    cancelTwoFactorChallenge,
     registerWithPassword,
+    updateAuthUser,
     signOut,
     clearAuthError,
   } = useAuth();
@@ -208,7 +216,7 @@ function SuiteAppContent() {
   };
 
   const recordToolActivity = (
-    tool: Exclude<ToolId, 'overview'>,
+    tool: Exclude<ToolId, 'overview' | 'admin'>,
     metricKey: keyof SuiteMetrics | null,
     action: string,
     detail: string
@@ -454,10 +462,51 @@ function SuiteAppContent() {
       <AuthGate
         signingIn={signingIn}
         authError={authError}
+        pendingChallenge={pendingChallenge}
+        publicConfig={publicConfig}
         onSignIn={signInWithPassword}
+        onVerifyTwoFactor={verifyTwoFactorCode}
+        onCancelTwoFactor={cancelTwoFactorChallenge}
         onRegister={registerWithPassword}
         onClearError={clearAuthError}
       />
+    );
+  }
+
+  if (user.needsTotpSetup) {
+    return (
+      <div className="min-h-screen bg-[#f4f6f9] dark:bg-[#0d1117] px-4 py-10 flex flex-col items-center justify-center">
+        <div className="max-w-2xl w-full space-y-5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <UratexBrandMark className="w-10 h-10 shrink-0" />
+              <div>
+                <div className="font-display font-bold text-lg text-slate-900 dark:text-white">
+                  {publicConfig.portalName}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Signed in as {user.email}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#dee2e6] dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+
+          <TotpEnrollmentCard
+            user={user}
+            totpPolicy={publicConfig.totpPolicy}
+            onUserUpdated={updateAuthUser}
+            mandatoryNotice
+          />
+        </div>
+      </div>
     );
   }
 
@@ -473,20 +522,32 @@ function SuiteAppContent() {
     );
   }
 
+  const isAdmin = user.role === 'super_admin' || user.role === 'admin';
+  const effectiveTool: ToolId = activeTool === 'admin' && !isAdmin ? 'overview' : activeTool;
+
   return (
     <AdminLayout
-      activeTool={activeTool}
+      activeTool={effectiveTool}
       onSelectTool={setActiveTool}
       theme={theme}
       onToggleTheme={handleToggleTheme}
+      portalName={publicConfig.portalName}
       user={{
         displayName: employeeProfile.fullName || user.displayName,
         email: employeeProfile.email || user.email || `@${user.username}`,
         photoURL: employeeProfile.avatarUrl || user.photoURL,
+        role: user.role,
       }}
       onSignOut={signOut}
     >
-      {activeTool === 'overview' && (
+      {publicConfig.maintenanceNotice && (
+        <div className="mb-5 p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{publicConfig.maintenanceNotice}</span>
+        </div>
+      )}
+
+      {effectiveTool === 'overview' && (
         <OverviewView
           metrics={metrics}
           shortLinks={shortLinks}
@@ -498,14 +559,17 @@ function SuiteAppContent() {
         />
       )}
 
-      {activeTool === 'profile' && (
+      {effectiveTool === 'profile' && (
         <ProfileView
           profile={employeeProfile}
           onSaveProfile={handleSaveEmployeeProfile}
+          authUser={user}
+          totpPolicy={publicConfig.totpPolicy}
+          onAuthUserUpdated={updateAuthUser}
         />
       )}
 
-      {activeTool === 'card' && (
+      {effectiveTool === 'card' && (
         <DigitalCardView
           profile={employeeProfile}
           onEditProfile={() => setActiveTool('profile')}
@@ -517,7 +581,7 @@ function SuiteAppContent() {
         />
       )}
 
-      {activeTool === 'qr' && (
+      {effectiveTool === 'qr' && (
         <QrGeneratorView
           initialUrl={qrPrefillUrl}
           employeeProfile={employeeProfile}
@@ -543,10 +607,11 @@ function SuiteAppContent() {
         />
       )}
 
-      {activeTool === 'shortener' && (
+      {effectiveTool === 'shortener' && (
         <UrlShortenerView
           initialUrl={shortenerPrefill?.url}
           initialTitle={shortenerPrefill?.title}
+          defaultProvider={publicConfig.urlShortenerProviderDefault}
           links={shortLinks}
           onCreateShortLink={handleCreateShortLink}
           onDeleteLink={handleDeleteShortLink}
@@ -556,7 +621,7 @@ function SuiteAppContent() {
         />
       )}
 
-      {activeTool === 'signature' && (
+      {effectiveTool === 'signature' && (
         <EmailSignatureView
           profile={signatureProfile}
           onSaveProfile={handleSaveSignatureProfile}
@@ -566,11 +631,18 @@ function SuiteAppContent() {
         />
       )}
 
-      {activeTool === 'logos' && (
+      {effectiveTool === 'logos' && (
         <LogoDownloaderView
           onExported={(action, detail) =>
             recordToolActivity('logos', 'logosDownloaded', action, detail)
           }
+        />
+      )}
+
+      {effectiveTool === 'admin' && isAdmin && (
+        <AdminSettingsView
+          currentUser={user}
+          onSettingsSaved={refreshPublicConfig}
         />
       )}
     </AdminLayout>

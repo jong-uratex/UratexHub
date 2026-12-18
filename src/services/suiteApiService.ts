@@ -1,7 +1,11 @@
 import type {
   ActivityEntry,
+  AdminUserSummary,
+  AppSettings,
   ClickDeviceType,
+  EmailValidationResult,
   EmployeeProfile,
+  PublicAppConfig,
   PublicBusinessCard,
   QrOsType,
   QrScanEvent,
@@ -10,6 +14,7 @@ import type {
   ShortLinkClickEvent,
   SignatureProfile,
   SuiteMetrics,
+  UserRole,
 } from '../types/suite';
 
 export interface AuthUser {
@@ -18,7 +23,32 @@ export interface AuthUser {
   email: string;
   displayName: string;
   photoURL: string;
+  role: UserRole;
+  totpEnabled: boolean;
+  needsTotpSetup: boolean;
 }
+
+export interface PendingTwoFactorChallenge {
+  challengeToken: string;
+  userPreview: {
+    displayName: string;
+    email: string;
+    username: string;
+    role: UserRole;
+  };
+}
+
+export type LoginResponse =
+  | {
+      requiresTwoFactor: true;
+      challengeToken: string;
+      userPreview: PendingTwoFactorChallenge['userPreview'];
+    }
+  | {
+      requiresTwoFactor?: false;
+      sessionToken: string;
+      user: AuthUser;
+    };
 
 export interface UserSuiteWorkspace {
   metrics: SuiteMetrics;
@@ -149,13 +179,39 @@ export interface RegisterPayload {
   displayName?: string;
 }
 
-export async function loginWithPassword(
-  payload: LoginPayload
-): Promise<{ sessionToken: string; user: AuthUser }> {
-  return apiRequest<{ sessionToken: string; user: AuthUser }>('/api/auth/login', {
+export async function fetchPublicAppConfig(): Promise<PublicAppConfig> {
+  return apiRequest<PublicAppConfig>('/api/auth/config', {
+    method: 'GET',
+    requireAuth: false,
+  });
+}
+
+export async function validateEmailForRegistration(
+  email: string
+): Promise<EmailValidationResult> {
+  return apiRequest<EmailValidationResult>('/api/auth/validate-email', {
+    method: 'POST',
+    requireAuth: false,
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function loginWithPassword(payload: LoginPayload): Promise<LoginResponse> {
+  return apiRequest<LoginResponse>('/api/auth/login', {
     method: 'POST',
     requireAuth: false,
     body: JSON.stringify(payload),
+  });
+}
+
+export async function verifyTotpLogin(
+  challengeToken: string,
+  code: string
+): Promise<{ sessionToken: string; user: AuthUser }> {
+  return apiRequest<{ sessionToken: string; user: AuthUser }>('/api/auth/verify-totp', {
+    method: 'POST',
+    requireAuth: false,
+    body: JSON.stringify({ challengeToken, code }),
   });
 }
 
@@ -167,6 +223,91 @@ export async function registerAccount(
     requireAuth: false,
     body: JSON.stringify(payload),
   });
+}
+
+export async function beginTotpSetup(): Promise<{
+  secret: string;
+  otpauthUri: string;
+  accountName: string;
+}> {
+  return apiRequest<{ secret: string; otpauthUri: string; accountName: string }>(
+    '/api/auth/totp/setup',
+    {
+      method: 'POST',
+    }
+  );
+}
+
+export async function confirmTotpSetup(
+  code: string
+): Promise<{ user: AuthUser; backupCodes: string[] }> {
+  return apiRequest<{ user: AuthUser; backupCodes: string[] }>(
+    '/api/auth/totp/verify-setup',
+    {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }
+  );
+}
+
+export async function disableTotp(
+  password: string,
+  code: string
+): Promise<{ user: AuthUser }> {
+  return apiRequest<{ user: AuthUser }>('/api/auth/totp/disable', {
+    method: 'POST',
+    body: JSON.stringify({ password, code }),
+  });
+}
+
+export async function fetchAdminSettings(): Promise<{
+  settings: AppSettings;
+  environment: { yourlsConfigured: boolean; yourlsApiUrl: string };
+}> {
+  return apiRequest<{
+    settings: AppSettings;
+    environment: { yourlsConfigured: boolean; yourlsApiUrl: string };
+  }>('/api/admin/settings', { method: 'GET' });
+}
+
+export async function updateAdminSettings(
+  patch: Partial<AppSettings>
+): Promise<{ settings: AppSettings }> {
+  return apiRequest<{ settings: AppSettings }>('/api/admin/settings', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function fetchAdminUsers(): Promise<AdminUserSummary[]> {
+  const res = await apiRequest<{ users: AdminUserSummary[] }>('/api/admin/users', {
+    method: 'GET',
+  });
+  return res.users || [];
+}
+
+export async function updateAdminUserRole(
+  uid: string,
+  role: UserRole
+): Promise<AdminUserSummary> {
+  const res = await apiRequest<{ user: AdminUserSummary }>(
+    `/api/admin/users/${encodeURIComponent(uid)}/role`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }
+  );
+  return res.user;
+}
+
+export async function resetAdminUserTotp(uid: string): Promise<AdminUserSummary> {
+  const res = await apiRequest<{ user: AdminUserSummary }>(
+    `/api/admin/users/${encodeURIComponent(uid)}/reset-totp`,
+    {
+      method: 'POST',
+    }
+  );
+  return res.user;
 }
 
 export async function logoutSession(): Promise<void> {

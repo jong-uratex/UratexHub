@@ -1,6 +1,11 @@
 import type { SqlDatabase } from '../../shared/sqlTypes';
 import { sha256Hex } from '../../shared/crypto';
-import { getSessionUser, type AuthUserRecord } from '../../shared/suiteRepository';
+import {
+  ensureSchemaUpgraded,
+  getSessionUser,
+  isAdminRole,
+  type AuthUserRecord,
+} from '../../shared/suiteRepository';
 
 export interface CloudflareEnv {
   DB?: SqlDatabase;
@@ -15,7 +20,11 @@ export interface PagesContext<P extends Record<string, string> = Record<string, 
   params: P;
 }
 
-export function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+export function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -35,6 +44,12 @@ export function requireDb(env: CloudflareEnv): SqlDatabase {
   return env.DB;
 }
 
+export async function requireReadyDb(env: CloudflareEnv): Promise<SqlDatabase> {
+  const db = requireDb(env);
+  await ensureSchemaUpgraded(db);
+  return db;
+}
+
 export function extractBearerToken(request: Request): string | null {
   const auth = request.headers.get('Authorization') || request.headers.get('authorization') || '';
   const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -47,10 +62,15 @@ export async function authenticateRequest(
   request: Request,
   db: SqlDatabase
 ): Promise<AuthUserRecord | null> {
+  await ensureSchemaUpgraded(db);
   const token = extractBearerToken(request);
   if (!token) return null;
   const hash = await sha256Hex(token);
   return getSessionUser(db, hash);
+}
+
+export function isAdminAuthorized(user: AuthUserRecord | null): user is AuthUserRecord {
+  return Boolean(user && isAdminRole(user.role));
 }
 
 export async function parseJsonBody<T = Record<string, unknown>>(request: Request): Promise<T> {

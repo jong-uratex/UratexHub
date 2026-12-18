@@ -7,7 +7,7 @@
 -- Or paste this entire file into Cloudflare Dashboard -> D1 -> uratex-hub-db -> Console.
 -- ============================================================================
 
--- 1. Authentication & Sessions (PBKDF2 password hashes + Bearer session tokens)
+-- 1. Authentication, User Levels, Google Authenticator (TOTP) & Sessions
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -15,6 +15,12 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   display_name TEXT NOT NULL DEFAULT '',
   photo_url TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'employee' CHECK (role IN ('super_admin', 'admin', 'manager', 'employee')),
+  totp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+  totp_secret TEXT NOT NULL DEFAULT '',
+  totp_pending_secret TEXT NOT NULL DEFAULT '',
+  totp_last_used_step INTEGER NOT NULL DEFAULT -1,
+  totp_backup_codes_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   last_login_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -33,6 +39,26 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at);
+
+-- Short-lived 2FA login challenge tokens before issuing a full session
+CREATE TABLE IF NOT EXISTS totp_challenges (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_totp_challenges_user_id ON totp_challenges (user_id);
+CREATE INDEX IF NOT EXISTS idx_totp_challenges_expires_at ON totp_challenges (expires_at);
+
+-- Admin-configurable workspace & security settings
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
 
 -- 2. Employee Digital Business Card Profiles & Public `/#/card/<slug>` Pages
 CREATE TABLE IF NOT EXISTS employee_profiles (

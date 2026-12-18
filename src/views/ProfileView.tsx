@@ -9,12 +9,17 @@ import {
   UserCircle2,
 } from 'lucide-react';
 import { COMPANY_ENTITIES, OFFICE_ADDRESSES } from '../constants/uratexDirectory';
-import { EmployeeProfile } from '../types/suite';
+import { TotpEnrollmentCard } from '../components/TotpEnrollmentCard';
+import type { AuthUser } from '../services/suiteApiService';
+import { EmployeeProfile, TotpPolicy } from '../types/suite';
 import { sanitizeCardSlug } from '../utils/vcard';
 
 interface ProfileViewProps {
   profile: EmployeeProfile;
   onSaveProfile: (next: EmployeeProfile, previousSlug?: string) => Promise<EmployeeProfile>;
+  authUser?: AuthUser;
+  totpPolicy?: TotpPolicy;
+  onAuthUserUpdated?: (nextUser: AuthUser) => void;
 }
 
 async function compressAvatarFile(file: File): Promise<string> {
@@ -53,6 +58,9 @@ async function compressAvatarFile(file: File): Promise<string> {
 export const ProfileView: React.FC<ProfileViewProps> = ({
   profile,
   onSaveProfile,
+  authUser,
+  totpPolicy = 'optional',
+  onAuthUserUpdated,
 }) => {
   const [form, setForm] = useState<EmployeeProfile>(profile);
   const [saving, setSaving] = useState(false);
@@ -130,7 +138,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   return (
-    <form onSubmit={handleSave} className="max-w-4xl space-y-6">
+    <div className="max-w-4xl space-y-6">
+      <form onSubmit={handleSave} className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-display font-bold tracking-tight text-slate-900 dark:text-white">
@@ -495,6 +504,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </button>
         </div>
       </div>
-    </form>
+      </form>
+
+      {authUser && onAuthUserUpdated && (
+        <TotpEnrollmentCard
+          user={authUser}
+          totpPolicy={totpPolicy}
+          onUserUpdated={onAuthUserUpdated}
+        />
+      )}
+    </div>
   );
 };

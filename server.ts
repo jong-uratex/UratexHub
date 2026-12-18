@@ -6,6 +6,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import type {
   ActivityEntry,
+  AppSettings,
   ClickDeviceType,
   EmployeeProfile,
   QrOsType,
@@ -25,16 +26,27 @@ import {
 import {
   AccountConflictError,
   addActivity,
+  adminResetUserTotp,
   authenticateWithPassword,
+  beginTotpEnrollment,
+  confirmTotpEnrollment,
   createSession,
+  createTotpChallenge,
   deleteQrPreset,
   deleteSession,
   deleteShortLink,
+  disableTotpEnrollment,
+  ensureSchemaUpgraded,
+  ForbiddenError,
+  getAppSettings,
+  getPublicAppConfig,
   getPublicCardBySlug,
   getSessionUser,
   incrementMetric,
   InvalidCredentialsError,
+  isAdminRole,
   linkQrPresetShortUrl,
+  listAdminUsers,
   listQrScans,
   loadWorkspace,
   recordQrScan,
@@ -45,7 +57,11 @@ import {
   saveQrPreset,
   saveSignatureProfile,
   SlugConflictError,
+  updateAppSettings,
+  updateUserRole,
+  validateRegistrationEmail,
   ValidationError,
+  verifyTotpChallengeAndLogin,
   type AuthUserRecord,
 } from './shared/suiteRepository';
 
@@ -116,6 +132,7 @@ async function startServer() {
   const dbPath =
     process.env.SQLITE_DB_PATH?.trim() || path.resolve(__dirname, 'data', 'uratexhub.sqlite');
   const db = new NodeSqliteD1Adapter(dbPath, schemaSql);
+  await ensureSchemaUpgraded(db);
 
   const app = express();
   app.set('trust proxy', true);
@@ -126,6 +143,30 @@ async function startServer() {
       status: 'ok',
       engine: 'sqlite-d1-compatible',
     });
+  });
+
+  app.get('/api/auth/config', async (_req: Request, res: Response) => {
+    try {
+      const config = await getPublicAppConfig(db, {
+        yourlsConfigured: Boolean(process.env.YOURLS_SIGNATURE?.trim()),
+      });
+      res.set('Cache-Control', 'no-store').json(config);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load portal configuration.',
+      });
+    }
+  });
+
+  app.post('/api/auth/validate-email', async (req: Request, res: Response) => {
+    try {
+      const result = await validateRegistrationEmail(db, req.body?.email);
+      res.set('Cache-Control', 'no-store').json(result);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to validate email address.',
+      });
+    }
   });
 
   app.post('/api/auth/register', async (req: Request, res: Response) => {
@@ -153,10 +194,62 @@ async function startServer() {
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     try {
-      const user = await authenticateWithPassword(db, req.body || {});
+      const result = await authenticateWithPassword(db, req.body || {});
+
+      if (result.requiresTwoFactor) {
+        const challengeToken = generateOpaqueToken(32);
+        const challengeHash = await sha256Hex(challengeToken);
+        await createTotpChallenge(db, result.user.uid, challengeHash, 5);
+        res.set('Cache-Control', 'no-store').json({
+          requiresTwoFactor: true,
+          challengeToken,
+          userPreview: {
+            displayName: result.user.displayName,
+            email: result.user.email,
+            username: result.user.username,
+            role: result.user.role,
+          },
+        });
+        return;
+      }
+
       const sessionToken = generateOpaqueToken(32);
       const tokenHash = await sha256Hex(sessionToken);
-      await createSession(db, user.uid, tokenHash, 7);
+      await createSession(db, result.user.uid, tokenHash, 7);
+
+      res
+        .set('Cache-Control', 'no-store')
+        .json({ sessionToken, user: result.user, requiresTwoFactor: false });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof InvalidCredentialsError) {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to sign in.',
+      });
+    }
+  });
+
+  app.post('/api/auth/verify-totp', async (req: Request, res: Response) => {
+    try {
+      const challengeToken =
+        typeof req.body?.challengeToken === 'string' ? req.body.challengeToken.trim() : '';
+      if (!challengeToken || challengeToken.length > 512) {
+        res.status(400).json({ error: 'Missing two-factor challenge token.' });
+        return;
+      }
+
+      const challengeHash = await sha256Hex(challengeToken);
+      const user = await verifyTotpChallengeAndLogin(db, challengeHash, req.body?.code);
+
+      const sessionToken = generateOpaqueToken(32);
+      const sessionHash = await sha256Hex(sessionToken);
+      await createSession(db, user.uid, sessionHash, 7);
 
       res.set('Cache-Control', 'no-store').json({ sessionToken, user });
     } catch (err: unknown) {
@@ -169,7 +262,7 @@ async function startServer() {
         return;
       }
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unable to sign in.',
+        error: err instanceof Error ? err.message : 'Unable to verify authenticator code.',
       });
     }
   });
@@ -200,6 +293,223 @@ async function startServer() {
     } catch (err: unknown) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to close session.',
+      });
+    }
+  });
+
+  app.post('/api/auth/totp/setup', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const setup = await beginTotpEnrollment(db, user.uid);
+      res.set('Cache-Control', 'no-store').json(setup);
+    } catch (err: unknown) {
+      if (err instanceof InvalidCredentialsError) {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to start authenticator setup.',
+      });
+    }
+  });
+
+  app.post('/api/auth/totp/verify-setup', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const result = await confirmTotpEnrollment(db, user.uid, req.body?.code);
+      res.set('Cache-Control', 'no-store').json(result);
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof InvalidCredentialsError) {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to verify authenticator setup.',
+      });
+    }
+  });
+
+  app.post('/api/auth/totp/disable', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      const updatedUser = await disableTotpEnrollment(
+        db,
+        user.uid,
+        req.body?.password,
+        req.body?.code
+      );
+      res.set('Cache-Control', 'no-store').json({ user: updatedUser });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof InvalidCredentialsError) {
+        res.status(401).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to disable authenticator.',
+      });
+    }
+  });
+
+  app.get('/api/admin/settings', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const settings = await getAppSettings(db);
+      res.set('Cache-Control', 'no-store').json({
+        settings,
+        environment: {
+          yourlsConfigured: Boolean(process.env.YOURLS_SIGNATURE?.trim()),
+          yourlsApiUrl: process.env.YOURLS_API_URL?.trim() || 'https://utx.ph/yourls-api.php',
+        },
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to load admin settings.',
+      });
+    }
+  });
+
+  app.put('/api/admin/settings', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const settings = await updateAppSettings(
+        db,
+        user,
+        (req.body || {}) as Partial<AppSettings>
+      );
+      res.set('Cache-Control', 'no-store').json({ settings });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to save admin settings.',
+      });
+    }
+  });
+
+  app.get('/api/admin/users', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const users = await listAdminUsers(db, user);
+      res.set('Cache-Control', 'no-store').json({ users });
+    } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to list workspace users.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/users/:id/role', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const rawId = typeof req.params.id === 'string' ? req.params.id : '';
+      const updatedUser = await updateUserRole(db, user, safeDecodeParam(rawId), req.body?.role);
+      res.set('Cache-Control', 'no-store').json({ user: updatedUser });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to update user level.',
+      });
+    }
+  });
+
+  app.post('/api/admin/users/:id/reset-totp', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticateRequest(req, db);
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      if (!isAdminRole(user.role)) {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const rawId = typeof req.params.id === 'string' ? req.params.id : '';
+      const updatedUser = await adminResetUserTotp(db, user, safeDecodeParam(rawId));
+      res.set('Cache-Control', 'no-store').json({ user: updatedUser });
+    } catch (err: unknown) {
+      if (err instanceof ValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to reset user authenticator.',
       });
     }
   });

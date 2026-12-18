@@ -94,14 +94,15 @@ test('username/email registration, password login, duplicate rejection, and sess
       identifier: 'MARIA.SANTOS',
       password: 'SecurePassword!2026',
     });
-    assert.equal(byUsername.uid, userA.uid);
+    assert.equal(byUsername.user.uid, userA.uid);
+    assert.equal(byUsername.requiresTwoFactor, false);
 
     // Authenticate by email
     const byEmail = await authenticateWithPassword(db, {
       identifier: 'maria.santos@uratex.com.ph',
       password: 'SecurePassword!2026',
     });
-    assert.equal(byEmail.uid, userA.uid);
+    assert.equal(byEmail.user.uid, userA.uid);
 
     // Rejects wrong password
     await assert.rejects(

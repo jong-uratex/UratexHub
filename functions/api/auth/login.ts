@@ -2,14 +2,20 @@ import { generateOpaqueToken, sha256Hex } from '../../../shared/crypto';
 import {
   authenticateWithPassword,
   createSession,
+  createTotpChallenge,
   InvalidCredentialsError,
   ValidationError,
 } from '../../../shared/suiteRepository';
-import { jsonResponse, parseJsonBody, requireDb, type PagesContext } from '../../_lib/cfContext';
+import {
+  jsonResponse,
+  parseJsonBody,
+  requireReadyDb,
+  type PagesContext,
+} from '../../_lib/cfContext';
 
 export const onRequestPost = async (context: PagesContext): Promise<Response> => {
   try {
-    const db = requireDb(context.env);
+    const db = await requireReadyDb(context.env);
     const body = await parseJsonBody<{
       identifier?: unknown;
       username?: unknown;
@@ -17,12 +23,32 @@ export const onRequestPost = async (context: PagesContext): Promise<Response> =>
       password?: unknown;
     }>(context.request);
 
-    const user = await authenticateWithPassword(db, body);
+    const result = await authenticateWithPassword(db, body);
+
+    if (result.requiresTwoFactor) {
+      const challengeToken = generateOpaqueToken(32);
+      const challengeHash = await sha256Hex(challengeToken);
+      await createTotpChallenge(db, result.user.uid, challengeHash, 5);
+      return jsonResponse(
+        {
+          requiresTwoFactor: true,
+          challengeToken,
+          userPreview: {
+            displayName: result.user.displayName,
+            email: result.user.email,
+            username: result.user.username,
+            role: result.user.role,
+          },
+        },
+        200
+      );
+    }
+
     const sessionToken = generateOpaqueToken(32);
     const tokenHash = await sha256Hex(sessionToken);
-    await createSession(db, user.uid, tokenHash, 7);
+    await createSession(db, result.user.uid, tokenHash, 7);
 
-    return jsonResponse({ sessionToken, user }, 200);
+    return jsonResponse({ sessionToken, user: result.user, requiresTwoFactor: false }, 200);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'INVALID_JSON') {
       return jsonResponse({ error: 'Invalid JSON payload.' }, 400);

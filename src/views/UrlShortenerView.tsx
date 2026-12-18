@@ -23,6 +23,7 @@ import { encodePortableUrl } from '../utils/storage';
 interface UrlShortenerViewProps {
   initialUrl?: string;
   initialTitle?: string;
+  defaultProvider?: 'yourls' | 'portable';
   links: ShortenedLinkItem[];
   onCreateShortLink: (payload: CreateShortLinkPayload) => Promise<CreateShortLinkResponse>;
   onDeleteLink: (id: string) => void;
@@ -43,6 +44,7 @@ function isSafeHttpUrl(url: string): boolean {
 export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
   initialUrl,
   initialTitle,
+  defaultProvider = 'yourls',
   links,
   onCreateShortLink,
   onDeleteLink,
@@ -53,7 +55,11 @@ export const UrlShortenerView: React.FC<UrlShortenerViewProps> = ({
   const [title, setTitle] = useState(initialTitle || '');
   const [destinationUrl, setDestinationUrl] = useState(initialUrl || '');
   const [customSlug, setCustomSlug] = useState('');
-  const [provider, setProvider] = useState<'yourls' | 'portable'>('yourls');
+  const [provider, setProvider] = useState<'yourls' | 'portable'>(defaultProvider);
+
+  useEffect(() => {
+    setProvider(defaultProvider);
+  }, [defaultProvider]);
 
   useEffect(() => {
     if (initialUrl) {

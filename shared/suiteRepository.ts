@@ -1,9 +1,13 @@
 import type {
   ActivityEntry,
+  AdminUserSummary,
+  AppSettings,
   BannerAnimationId,
   CardThemeId,
   ClickDeviceType,
+  EmailValidationResult,
   EmployeeProfile,
+  PublicAppConfig,
   PublicBusinessCard,
   QrOsType,
   QrPayloadType,
@@ -13,12 +17,21 @@ import type {
   ShortLinkClickEvent,
   SignatureProfile,
   SuiteMetrics,
+  TotpPolicy,
+  UserRole,
 } from '../src/types/suite';
 import {
   hashPassword,
   verifyDummyPassword,
   verifyPasswordHash,
 } from './crypto';
+import {
+  REQUIRED_EMAIL_DOMAIN,
+  validateCorporateEmail,
+  verifyEmailDomainMx,
+  type FetchLike,
+  type MxValidationResult,
+} from './emailValidation';
 import type { SqlDatabase } from './sqlTypes';
 import {
   buildShortUrl,
@@ -28,7 +41,43 @@ import {
   sanitizeShortSlug,
   validateDestinationUrl,
 } from './shortenerLogic';
+import {
+  buildOtpAuthUri,
+  generateBackupCodes,
+  generateTotpSecret,
+  matchAndConsumeBackupCode,
+  verifyTotpCode,
+} from './totp';
 import { isYourlsUrl } from './yourlsClient';
+
+export const SUPER_ADMIN_EMAIL = 'jenor.ricafort@uratex.com.ph';
+export const VALID_ROLES: UserRole[] = ['super_admin', 'admin', 'manager', 'employee'];
+export const VALID_TOTP_POLICIES: TotpPolicy[] = ['optional', 'admins_required', 'all_required'];
+
+export function isAdminRole(role: UserRole): boolean {
+  return role === 'super_admin' || role === 'admin';
+}
+
+export function normalizeRole(raw: unknown, email?: string): UserRole {
+  if (typeof email === 'string' && email.trim().toLowerCase() === SUPER_ADMIN_EMAIL) {
+    return 'super_admin';
+  }
+  if (typeof raw === 'string' && VALID_ROLES.includes(raw as UserRole)) {
+    return raw as UserRole;
+  }
+  return 'employee';
+}
+
+export function computeNeedsTotpSetup(
+  role: UserRole,
+  totpEnabled: boolean,
+  policy: TotpPolicy
+): boolean {
+  if (totpEnabled) return false;
+  if (policy === 'all_required') return true;
+  if (policy === 'admins_required' && isAdminRole(role)) return true;
+  return false;
+}
 
 function normalizeShortLinkProvider(
   rawProvider: unknown,
@@ -73,12 +122,22 @@ export class InvalidCredentialsError extends Error {
   }
 }
 
+export class ForbiddenError extends Error {
+  constructor(message = 'You do not have permission to perform this action.') {
+    super(message);
+    this.name = 'ForbiddenError';
+  }
+}
+
 export interface AuthUserRecord {
   uid: string;
   username: string;
   email: string;
   displayName: string;
   photoURL: string;
+  role: UserRole;
+  totpEnabled: boolean;
+  needsTotpSetup: boolean;
 }
 
 export interface LoadedWorkspaceData {
@@ -233,7 +292,6 @@ function normalizeOs(raw: unknown): QrOsType {
 }
 
 const USERNAME_REGEX = /^[a-z0-9._-]{3,32}$/;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export interface RegisterUserInput {
   username?: unknown;
@@ -249,10 +307,145 @@ export interface LoginUserInput {
   password?: unknown;
 }
 
+export interface PasswordLoginResult {
+  user: AuthUserRecord;
+  requiresTwoFactor: boolean;
+}
+
+function buildAuthUserRecord(
+  row: Record<string, unknown>,
+  totpPolicy: TotpPolicy
+): AuthUserRecord {
+  const email = String(row.email || '').trim().toLowerCase();
+  const role = normalizeRole(row.role, email);
+  const totpEnabled = Boolean(Number(row.totpEnabled ?? 0));
+  return {
+    uid: String(row.uid),
+    username: String(row.username || ''),
+    email,
+    displayName: String(row.displayName || row.username || ''),
+    photoURL: String(row.photoURL || ''),
+    role,
+    totpEnabled,
+    needsTotpSetup: computeNeedsTotpSetup(role, totpEnabled, totpPolicy),
+  };
+}
+
+export async function validateRegistrationEmail(
+  db: SqlDatabase,
+  rawEmail: unknown,
+  fetchFn: FetchLike = fetch
+): Promise<EmailValidationResult> {
+  const settings = await getAppSettings(db);
+  const parsed = validateCorporateEmail(rawEmail);
+
+  if (!parsed.valid) {
+    return {
+      ok: false,
+      email: parsed.email,
+      validFormat: false,
+      domainAllowed: false,
+      mxChecked: false,
+      mxValid: false,
+      mxHosts: [],
+      alreadyRegistered: false,
+      preApprovedAllowed: false,
+      message: parsed.reason || 'Only @uratex.com.ph email addresses are allowed.',
+    };
+  }
+
+  const [existingEmail, mxResult] = await Promise.all([
+    db
+      .prepare(`SELECT id FROM users WHERE email = ? COLLATE NOCASE LIMIT 1`)
+      .bind(parsed.email)
+      .first<{ id: string }>(),
+    settings.enforceMxValidation
+      ? verifyEmailDomainMx(parsed.domain, fetchFn)
+      : Promise.resolve<MxValidationResult>({ checked: false, valid: true, mxHosts: [] }),
+  ]);
+
+  const alreadyRegistered = Boolean(existingEmail);
+  const preApprovedAllowed =
+    !settings.requirePreApprovedEmails ||
+    parsed.email === SUPER_ADMIN_EMAIL ||
+    settings.preApprovedEmails.includes(parsed.email);
+
+  if (!mxResult.valid) {
+    return {
+      ok: false,
+      email: parsed.email,
+      validFormat: true,
+      domainAllowed: true,
+      mxChecked: mxResult.checked,
+      mxValid: false,
+      mxHosts: mxResult.mxHosts,
+      alreadyRegistered,
+      preApprovedAllowed,
+      message: mxResult.reason || `Mail server validation failed for @${parsed.domain}.`,
+    };
+  }
+
+  if (alreadyRegistered) {
+    return {
+      ok: false,
+      email: parsed.email,
+      validFormat: true,
+      domainAllowed: true,
+      mxChecked: mxResult.checked,
+      mxValid: true,
+      mxHosts: mxResult.mxHosts,
+      alreadyRegistered: true,
+      preApprovedAllowed,
+      message: 'An account with this @uratex.com.ph email address already exists.',
+    };
+  }
+
+  if (!preApprovedAllowed) {
+    return {
+      ok: false,
+      email: parsed.email,
+      validFormat: true,
+      domainAllowed: true,
+      mxChecked: mxResult.checked,
+      mxValid: true,
+      mxHosts: mxResult.mxHosts,
+      alreadyRegistered: false,
+      preApprovedAllowed: false,
+      message:
+        'This @uratex.com.ph email is not on the administrator pre-approved roster yet. Contact your UratexHub administrator.',
+    };
+  }
+
+  return {
+    ok: true,
+    email: parsed.email,
+    validFormat: true,
+    domainAllowed: true,
+    mxChecked: mxResult.checked,
+    mxValid: true,
+    mxHosts: mxResult.mxHosts,
+    alreadyRegistered: false,
+    preApprovedAllowed: true,
+    message: mxResult.checked
+      ? `Verified @${parsed.domain} mail domain (${mxResult.mxHosts[0] || 'MX active'}) — email is available.`
+      : `Valid @${parsed.domain} email address — available for registration.`,
+  };
+}
+
 export async function registerUserWithPassword(
   db: SqlDatabase,
-  input: RegisterUserInput
+  input: RegisterUserInput,
+  fetchFn: FetchLike = fetch
 ): Promise<AuthUserRecord> {
+  const settings = await getAppSettings(db);
+  const emailCandidate = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+
+  if (!settings.allowRegistration && emailCandidate !== SUPER_ADMIN_EMAIL) {
+    throw new ValidationError(
+      'New account registration is currently paused by an administrator.'
+    );
+  }
+
   const usernameRaw = typeof input.username === 'string' ? input.username.trim().toLowerCase() : '';
   if (!USERNAME_REGEX.test(usernameRaw)) {
     throw new ValidationError(
@@ -260,18 +453,21 @@ export async function registerUserWithPassword(
     );
   }
 
-  const emailRaw = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
-  if (!emailRaw || emailRaw.length > 254 || !EMAIL_REGEX.test(emailRaw)) {
-    throw new ValidationError('Enter a valid email address.');
-  }
-
   const password = typeof input.password === 'string' ? input.password : '';
   if (password.length < 8 || password.length > 128) {
     throw new ValidationError('Password must be between 8 and 128 characters.');
   }
 
-  const displayNameRaw = typeof input.displayName === 'string' ? input.displayName.trim() : '';
-  const displayName = (displayNameRaw || usernameRaw).slice(0, 120);
+  const emailCheck = await validateRegistrationEmail(db, emailCandidate, fetchFn);
+  if (!emailCheck.validFormat || !emailCheck.domainAllowed || !emailCheck.mxValid) {
+    throw new ValidationError(emailCheck.message);
+  }
+  if (emailCheck.alreadyRegistered) {
+    throw new AccountConflictError('email', emailCheck.message);
+  }
+  if (!emailCheck.preApprovedAllowed) {
+    throw new ValidationError(emailCheck.message);
+  }
 
   const existingUsername = await db
     .prepare(`SELECT id FROM users WHERE username = ? COLLATE NOCASE LIMIT 1`)
@@ -281,13 +477,9 @@ export async function registerUserWithPassword(
     throw new AccountConflictError('username', 'That username is already taken.');
   }
 
-  const existingEmail = await db
-    .prepare(`SELECT id FROM users WHERE email = ? COLLATE NOCASE LIMIT 1`)
-    .bind(emailRaw)
-    .first<{ id: string }>();
-  if (existingEmail) {
-    throw new AccountConflictError('email', 'An account with this email address already exists.');
-  }
+  const displayNameRaw = typeof input.displayName === 'string' ? input.displayName.trim() : '';
+  const displayName = (displayNameRaw || usernameRaw).slice(0, 120);
+  const role: UserRole = emailCheck.email === SUPER_ADMIN_EMAIL ? 'super_admin' : 'employee';
 
   const uid = makeId('usr');
   const passwordHash = await hashPassword(password);
@@ -295,25 +487,32 @@ export async function registerUserWithPassword(
 
   await db
     .prepare(
-      `INSERT INTO users (id, username, email, password_hash, display_name, photo_url, created_at, updated_at, last_login_at)
-       VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`
+      `INSERT INTO users (
+         id, username, email, password_hash, display_name, photo_url, role,
+         totp_enabled, totp_secret, totp_pending_secret, totp_last_used_step, totp_backup_codes_json,
+         created_at, updated_at, last_login_at
+       )
+       VALUES (?, ?, ?, ?, ?, '', ?, 0, '', '', -1, '[]', ?, ?, ?)`
     )
-    .bind(uid, usernameRaw, emailRaw, passwordHash, displayName, now, now, now)
+    .bind(uid, usernameRaw, emailCheck.email, passwordHash, displayName, role, now, now, now)
     .run();
 
   return {
     uid,
     username: usernameRaw,
-    email: emailRaw,
+    email: emailCheck.email,
     displayName,
     photoURL: '',
+    role,
+    totpEnabled: false,
+    needsTotpSetup: computeNeedsTotpSetup(role, false, settings.totpPolicy),
   };
 }
 
 export async function authenticateWithPassword(
   db: SqlDatabase,
   input: LoginUserInput
-): Promise<AuthUserRecord> {
+): Promise<PasswordLoginResult> {
   const rawIdentifier =
     typeof input.identifier === 'string'
       ? input.identifier
@@ -329,23 +528,20 @@ export async function authenticateWithPassword(
     throw new ValidationError('Enter your username or email and password.');
   }
 
-  const row = await db
-    .prepare(
-      `SELECT id AS uid, username, email, password_hash AS passwordHash,
-              display_name AS displayName, photo_url AS photoURL
-       FROM users
-       WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
-       LIMIT 1`
-    )
-    .bind(identifier, identifier)
-    .first<{
-      uid: string;
-      username: string;
-      email: string;
-      passwordHash: string;
-      displayName: string;
-      photoURL: string;
-    }>();
+  const [row, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id AS uid, username, email, password_hash AS passwordHash,
+                display_name AS displayName, photo_url AS photoURL,
+                role, totp_enabled AS totpEnabled
+         FROM users
+         WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
+         LIMIT 1`
+      )
+      .bind(identifier, identifier)
+      .first<Record<string, unknown>>(),
+    getAppSettings(db),
+  ]);
 
   if (!row || !row.passwordHash) {
     await verifyDummyPassword(password);
@@ -357,18 +553,19 @@ export async function authenticateWithPassword(
     throw new InvalidCredentialsError();
   }
 
+  const emailLower = String(row.email || '').trim().toLowerCase();
+  const enforcedRole = normalizeRole(row.role, emailLower);
   const now = new Date().toISOString();
+
   await db
-    .prepare(`UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?`)
-    .bind(now, now, row.uid)
+    .prepare(`UPDATE users SET last_login_at = ?, updated_at = ?, role = ? WHERE id = ?`)
+    .bind(now, now, enforcedRole, String(row.uid))
     .run();
 
+  const user = buildAuthUserRecord({ ...row, role: enforcedRole }, settings.totpPolicy);
   return {
-    uid: String(row.uid),
-    username: String(row.username),
-    email: String(row.email),
-    displayName: String(row.displayName || row.username || ''),
-    photoURL: String(row.photoURL || ''),
+    user,
+    requiresTwoFactor: user.totpEnabled,
   };
 }
 
@@ -401,32 +598,24 @@ export async function getSessionUser(
   tokenHash: string
 ): Promise<AuthUserRecord | null> {
   const now = new Date().toISOString();
-  const row = await db
-    .prepare(
-      `SELECT u.id AS uid, u.username AS username, u.email AS email,
-              u.display_name AS displayName, u.photo_url AS photoURL
-       FROM sessions s
-       INNER JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?
-       LIMIT 1`
-    )
-    .bind(tokenHash, now)
-    .first<{
-      uid: string;
-      username: string;
-      email: string;
-      displayName: string;
-      photoURL: string;
-    }>();
+  const [row, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT u.id AS uid, u.username AS username, u.email AS email,
+                u.display_name AS displayName, u.photo_url AS photoURL,
+                u.role AS role, u.totp_enabled AS totpEnabled
+         FROM sessions s
+         INNER JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.expires_at > ?
+         LIMIT 1`
+      )
+      .bind(tokenHash, now)
+      .first<Record<string, unknown>>(),
+    getAppSettings(db),
+  ]);
 
   if (!row) return null;
-  return {
-    uid: String(row.uid),
-    username: String(row.username || ''),
-    email: String(row.email),
-    displayName: String(row.displayName || ''),
-    photoURL: String(row.photoURL || ''),
-  };
+  return buildAuthUserRecord(row, settings.totpPolicy);
 }
 
 export async function deleteSession(db: SqlDatabase, tokenHash: string): Promise<void> {
@@ -439,55 +628,57 @@ export async function loadWorkspace(
 ): Promise<LoadedWorkspaceData> {
   const uid = user.uid;
 
-  const [metricsRow, profileRow, signatureRow, linksRes, qrRes, activityRes] = await Promise.all([
-    db
-      .prepare(
-        `SELECT qr_generated, links_shortened, signatures_created, logos_downloaded
-         FROM suite_metrics WHERE user_id = ? LIMIT 1`
-      )
-      .bind(uid)
-      .first<Record<string, unknown>>(),
-    db
-      .prepare(`SELECT * FROM employee_profiles WHERE user_id = ? LIMIT 1`)
-      .bind(uid)
-      .first<Record<string, unknown>>(),
-    db
-      .prepare(`SELECT * FROM signature_profiles WHERE user_id = ? LIMIT 1`)
-      .bind(uid)
-      .first<Record<string, unknown>>(),
-    db
-      .prepare(
-        `SELECT id, title, original_url, short_url, slug, provider, clicks, created_at
-         FROM short_links
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 50`
-      )
-      .bind(uid)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare(
-        `SELECT id, label, type, payload, fg_color, bg_color, include_logo, scans,
-                short_url, short_link_id, utm_source, utm_medium, utm_campaign,
-                created_at, updated_at
-         FROM qr_presets
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 25`
-      )
-      .bind(uid)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare(
-        `SELECT id, tool, action, detail, created_at
-         FROM activity_logs
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 25`
-      )
-      .bind(uid)
-      .all<Record<string, unknown>>(),
-  ]);
+  const [metricsRow, profileRow, signatureRow, linksRes, qrRes, activityRes, appSettings] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT qr_generated, links_shortened, signatures_created, logos_downloaded
+           FROM suite_metrics WHERE user_id = ? LIMIT 1`
+        )
+        .bind(uid)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare(`SELECT * FROM employee_profiles WHERE user_id = ? LIMIT 1`)
+        .bind(uid)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare(`SELECT * FROM signature_profiles WHERE user_id = ? LIMIT 1`)
+        .bind(uid)
+        .first<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT id, title, original_url, short_url, slug, provider, clicks, created_at
+           FROM short_links
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 50`
+        )
+        .bind(uid)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT id, label, type, payload, fg_color, bg_color, include_logo, scans,
+                  short_url, short_link_id, utm_source, utm_medium, utm_campaign,
+                  created_at, updated_at
+           FROM qr_presets
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 25`
+        )
+        .bind(uid)
+        .all<Record<string, unknown>>(),
+      db
+        .prepare(
+          `SELECT id, tool, action, detail, created_at
+           FROM activity_logs
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 25`
+        )
+        .bind(uid)
+        .all<Record<string, unknown>>(),
+      getAppSettings(db),
+    ]);
 
   const metrics: SuiteMetrics = metricsRow
     ? {
@@ -509,12 +700,12 @@ export async function loadWorkspace(
         fullName: String(profileRow.full_name ?? ''),
         jobTitle: String(profileRow.job_title ?? ''),
         department: String(profileRow.department ?? ''),
-        company: String(profileRow.company || DEFAULT_COMPANY),
+        company: String(profileRow.company || appSettings.defaultCompany),
         officeLocation: String(profileRow.office_location || DEFAULT_ADDRESS),
         email: String(profileRow.email ?? ''),
         mobilePhone: String(profileRow.mobile_phone ?? ''),
         workPhone: String(profileRow.work_phone ?? ''),
-        website: String(profileRow.website || 'https://www.uratex.com.ph'),
+        website: String(profileRow.website || appSettings.defaultWebsite),
         bio: String(profileRow.bio ?? ''),
         linkedinUrl: String(profileRow.linkedin_url ?? ''),
         facebookUrl: String(profileRow.facebook_url ?? ''),
@@ -534,12 +725,12 @@ export async function loadWorkspace(
         fullName: user.displayName.slice(0, 120),
         jobTitle: '',
         department: '',
-        company: DEFAULT_COMPANY,
+        company: appSettings.defaultCompany,
         officeLocation: DEFAULT_ADDRESS,
         email: user.email.slice(0, 254),
         mobilePhone: '',
         workPhone: '',
-        website: 'https://www.uratex.com.ph',
+        website: appSettings.defaultWebsite,
         bio: '',
         linkedinUrl: '',
         facebookUrl: '',
@@ -562,7 +753,7 @@ export async function loadWorkspace(
         department: String(signatureRow.department ?? ''),
         contactNumber: String(signatureRow.contact_number ?? ''),
         email: String(signatureRow.email ?? ''),
-        company: String(signatureRow.company || DEFAULT_COMPANY),
+        company: String(signatureRow.company || appSettings.defaultCompany),
         address: String(signatureRow.address || DEFAULT_ADDRESS),
       }
     : {
@@ -1613,4 +1804,772 @@ export async function addActivity(
     detail,
     timestamp: now,
   };
+}
+
+// ============================================================================
+// Schema Upgrade Runner (Cloudflare D1 + Local SQLite Safe Migration)
+// ============================================================================
+
+const upgradedDbs = new WeakSet<object>();
+
+export async function ensureSchemaUpgraded(db: SqlDatabase): Promise<void> {
+  if (upgradedDbs.has(db)) return;
+
+  const colsRes = await db
+    .prepare(`SELECT name FROM pragma_table_info('users')`)
+    .all<{ name: string }>();
+  const existingCols = new Set((colsRes.results || []).map((r) => String(r.name)));
+
+  if (existingCols.size > 0) {
+    const migrations: Array<[string, string]> = [
+      ['role', `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'employee'`],
+      ['totp_enabled', `ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`],
+      ['totp_secret', `ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`],
+      [
+        'totp_pending_secret',
+        `ALTER TABLE users ADD COLUMN totp_pending_secret TEXT NOT NULL DEFAULT ''`,
+      ],
+      [
+        'totp_last_used_step',
+        `ALTER TABLE users ADD COLUMN totp_last_used_step INTEGER NOT NULL DEFAULT -1`,
+      ],
+      [
+        'totp_backup_codes_json',
+        `ALTER TABLE users ADD COLUMN totp_backup_codes_json TEXT NOT NULL DEFAULT '[]'`,
+      ],
+    ];
+
+    for (const [col, ddl] of migrations) {
+      if (!existingCols.has(col)) {
+        try {
+          await db.prepare(ddl).run();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/duplicate column name/i.test(msg)) {
+            throw err;
+          }
+        }
+      }
+    }
+  }
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS totp_challenges (
+         token_hash TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL,
+         expires_at TEXT NOT NULL,
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+       )`
+    )
+    .run();
+
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_totp_challenges_user_id ON totp_challenges (user_id)`)
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_totp_challenges_expires_at ON totp_challenges (expires_at)`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS app_settings (
+         key TEXT PRIMARY KEY,
+         value TEXT NOT NULL,
+         updated_by TEXT NOT NULL DEFAULT '',
+         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+       )`
+    )
+    .run();
+
+  // Guarantee jenor.ricafort@uratex.com.ph is always Super Admin
+  await db
+    .prepare(
+      `UPDATE users SET role = 'super_admin' WHERE email = ? COLLATE NOCASE AND role != 'super_admin'`
+    )
+    .bind(SUPER_ADMIN_EMAIL)
+    .run();
+
+  upgradedDbs.add(db);
+}
+
+// ============================================================================
+// Google Authenticator (RFC 6238 TOTP) 2FA Lifecycle
+// ============================================================================
+
+function parseBackupHashes(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export async function createTotpChallenge(
+  db: SqlDatabase,
+  userId: string,
+  tokenHash: string,
+  ttlMinutes = 5
+): Promise<void> {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
+
+  await db
+    .prepare(`DELETE FROM totp_challenges WHERE user_id = ? AND expires_at <= ?`)
+    .bind(userId, now.toISOString())
+    .run();
+
+  await db
+    .prepare(
+      `INSERT INTO totp_challenges (token_hash, user_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?)`
+    )
+    .bind(tokenHash, userId, expiresAt, now.toISOString())
+    .run();
+}
+
+export async function verifyTotpChallengeAndLogin(
+  db: SqlDatabase,
+  tokenHash: string,
+  rawCode: unknown
+): Promise<AuthUserRecord> {
+  const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+  if (!code) {
+    throw new ValidationError('Enter your 6-digit Google Authenticator code or backup code.');
+  }
+
+  const now = new Date().toISOString();
+  const [row, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT u.id AS uid, u.username AS username, u.email AS email,
+                u.display_name AS displayName, u.photo_url AS photoURL,
+                u.role AS role, u.totp_enabled AS totpEnabled,
+                u.totp_secret AS totpSecret, u.totp_last_used_step AS totpLastUsedStep,
+                u.totp_backup_codes_json AS totpBackupCodesJson
+         FROM totp_challenges c
+         INNER JOIN users u ON u.id = c.user_id
+         WHERE c.token_hash = ? AND c.expires_at > ?
+         LIMIT 1`
+      )
+      .bind(tokenHash, now)
+      .first<Record<string, unknown>>(),
+    getAppSettings(db),
+  ]);
+
+  if (!row) {
+    throw new InvalidCredentialsError(
+      'Two-factor authentication challenge expired. Please sign in with your password again.'
+    );
+  }
+
+  const secret = String(row.totpSecret || '');
+  const lastUsedStep = Number(row.totpLastUsedStep ?? -1);
+  const totpCheck = secret
+    ? await verifyTotpCode(secret, code, { window: 1, lastUsedStep })
+    : { valid: false, matchedStep: null };
+
+  const uid = String(row.uid);
+
+  if (totpCheck.valid && totpCheck.matchedStep !== null) {
+    await Promise.all([
+      db
+        .prepare(
+          `UPDATE users SET totp_last_used_step = ?, last_login_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .bind(totpCheck.matchedStep, now, now, uid)
+        .run(),
+      db.prepare(`DELETE FROM totp_challenges WHERE token_hash = ?`).bind(tokenHash).run(),
+    ]);
+    return buildAuthUserRecord(row, settings.totpPolicy);
+  }
+
+  const backupHashes = parseBackupHashes(row.totpBackupCodesJson);
+  const backupResult = await matchAndConsumeBackupCode(code, backupHashes);
+  if (backupResult.matched) {
+    await Promise.all([
+      db
+        .prepare(
+          `UPDATE users SET totp_backup_codes_json = ?, last_login_at = ?, updated_at = ? WHERE id = ?`
+        )
+        .bind(JSON.stringify(backupResult.remainingHashes), now, now, uid)
+        .run(),
+      db.prepare(`DELETE FROM totp_challenges WHERE token_hash = ?`).bind(tokenHash).run(),
+    ]);
+    return buildAuthUserRecord(row, settings.totpPolicy);
+  }
+
+  throw new ValidationError('Invalid Google Authenticator code or backup recovery code.');
+}
+
+export async function beginTotpEnrollment(
+  db: SqlDatabase,
+  userId: string
+): Promise<{ secret: string; otpauthUri: string; accountName: string }> {
+  const row = await db
+    .prepare(`SELECT email, username FROM users WHERE id = ? LIMIT 1`)
+    .bind(userId)
+    .first<{ email: string; username: string }>();
+
+  if (!row) {
+    throw new InvalidCredentialsError('User account not found.');
+  }
+
+  const secret = generateTotpSecret(20);
+  const accountName = String(row.email || row.username);
+  const otpauthUri = buildOtpAuthUri({
+    secret,
+    accountName,
+    issuer: 'UratexHub',
+  });
+  const now = new Date().toISOString();
+
+  await db
+    .prepare(`UPDATE users SET totp_pending_secret = ?, updated_at = ? WHERE id = ?`)
+    .bind(secret, now, userId)
+    .run();
+
+  return { secret, otpauthUri, accountName };
+}
+
+export async function confirmTotpEnrollment(
+  db: SqlDatabase,
+  userId: string,
+  rawCode: unknown
+): Promise<{ user: AuthUserRecord; backupCodes: string[] }> {
+  const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+  if (!code) {
+    throw new ValidationError('Enter the 6-digit code shown in Google Authenticator.');
+  }
+
+  const [row, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id AS uid, username, email, display_name AS displayName, photo_url AS photoURL,
+                role, totp_pending_secret AS totpPendingSecret
+         FROM users WHERE id = ? LIMIT 1`
+      )
+      .bind(userId)
+      .first<Record<string, unknown>>(),
+    getAppSettings(db),
+  ]);
+
+  if (!row) {
+    throw new InvalidCredentialsError('User account not found.');
+  }
+
+  const pendingSecret = String(row.totpPendingSecret || '');
+  if (!pendingSecret) {
+    throw new ValidationError('Start Google Authenticator setup first to generate a QR key.');
+  }
+
+  const verified = await verifyTotpCode(pendingSecret, code, { window: 1 });
+  if (!verified.valid || verified.matchedStep === null) {
+    throw new ValidationError(
+      'The 6-digit Google Authenticator code did not match. Check your device clock and try again.'
+    );
+  }
+
+  const { plainCodes, hashedCodes } = await generateBackupCodes(8);
+  const now = new Date().toISOString();
+
+  await db
+    .prepare(
+      `UPDATE users
+       SET totp_enabled = 1,
+           totp_secret = ?,
+           totp_pending_secret = '',
+           totp_last_used_step = ?,
+           totp_backup_codes_json = ?,
+           updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(pendingSecret, verified.matchedStep, JSON.stringify(hashedCodes), now, userId)
+    .run();
+
+  const user = buildAuthUserRecord({ ...row, totpEnabled: 1 }, settings.totpPolicy);
+  return { user, backupCodes: plainCodes };
+}
+
+export async function disableTotpEnrollment(
+  db: SqlDatabase,
+  userId: string,
+  rawPassword: unknown,
+  rawCode: unknown
+): Promise<AuthUserRecord> {
+  const password = typeof rawPassword === 'string' ? rawPassword : '';
+  const code = typeof rawCode === 'string' ? rawCode.trim() : '';
+
+  if (!password) {
+    throw new ValidationError('Enter your account password to disable Google Authenticator.');
+  }
+
+  const [row, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id AS uid, username, email, display_name AS displayName, photo_url AS photoURL,
+                password_hash AS passwordHash, role, totp_enabled AS totpEnabled,
+                totp_secret AS totpSecret, totp_last_used_step AS totpLastUsedStep,
+                totp_backup_codes_json AS totpBackupCodesJson
+         FROM users WHERE id = ? LIMIT 1`
+      )
+      .bind(userId)
+      .first<Record<string, unknown>>(),
+    getAppSettings(db),
+  ]);
+
+  if (!row) {
+    throw new InvalidCredentialsError('User account not found.');
+  }
+
+  const role = normalizeRole(row.role, String(row.email || ''));
+  if (computeNeedsTotpSetup(role, false, settings.totpPolicy)) {
+    throw new ForbiddenError(
+      'Your organization 2FA policy requires Google Authenticator to remain enabled for your account level.'
+    );
+  }
+
+  const validPass = await verifyPasswordHash(password, String(row.passwordHash || ''));
+  if (!validPass) {
+    throw new InvalidCredentialsError('Incorrect password.');
+  }
+
+  if (Number(row.totpEnabled) === 1) {
+    const secret = String(row.totpSecret || '');
+    const lastUsedStep = Number(row.totpLastUsedStep ?? -1);
+    const totpCheck = secret
+      ? await verifyTotpCode(secret, code, { window: 1, lastUsedStep })
+      : { valid: false, matchedStep: null };
+
+    if (!totpCheck.valid) {
+      const backupHashes = parseBackupHashes(row.totpBackupCodesJson);
+      const backupResult = await matchAndConsumeBackupCode(code, backupHashes);
+      if (!backupResult.matched) {
+        throw new ValidationError(
+          'Enter a valid 6-digit Google Authenticator code or backup recovery code to confirm disabling 2FA.'
+        );
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE users
+       SET totp_enabled = 0,
+           totp_secret = '',
+           totp_pending_secret = '',
+           totp_last_used_step = -1,
+           totp_backup_codes_json = '[]',
+           updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(now, userId)
+    .run();
+
+  return buildAuthUserRecord({ ...row, totpEnabled: 0 }, settings.totpPolicy);
+}
+
+// ============================================================================
+// App Settings & Admin User Level Management
+// ============================================================================
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  portalName: 'UratexHub',
+  portalSubtitle: 'Employee Productivity Portal',
+  maintenanceNotice: '',
+  allowRegistration: true,
+  enforceMxValidation: true,
+  requirePreApprovedEmails: false,
+  preApprovedEmails: [],
+  totpPolicy: 'optional',
+  defaultCompany: DEFAULT_COMPANY,
+  defaultWebsite: 'https://www.uratex.com.ph',
+  urlShortenerProviderDefault: 'yourls',
+};
+
+function parseBoolSetting(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  return fallback;
+}
+
+export async function getAppSettings(db: SqlDatabase): Promise<AppSettings> {
+  const res = await db
+    .prepare(`SELECT key, value, updated_by, updated_at FROM app_settings`)
+    .all<{ key: string; value: string; updated_by: string; updated_at: string }>();
+
+  const map = new Map<string, string>();
+  let latestUpdatedAt = '';
+  let latestUpdatedBy = '';
+
+  for (const row of res.results || []) {
+    map.set(String(row.key), String(row.value));
+    const ts = String(row.updated_at || '');
+    if (ts > latestUpdatedAt) {
+      latestUpdatedAt = ts;
+      latestUpdatedBy = String(row.updated_by || '');
+    }
+  }
+
+  let preApprovedEmails: string[] = [];
+  const rawPreApproved = map.get('preApprovedEmails');
+  if (rawPreApproved) {
+    try {
+      const parsed = JSON.parse(rawPreApproved);
+      if (Array.isArray(parsed)) {
+        preApprovedEmails = parsed
+          .map((item) => (typeof item === 'string' ? item.trim().toLowerCase() : ''))
+          .filter((email) => validateCorporateEmail(email).valid);
+      }
+    } catch {
+      preApprovedEmails = [];
+    }
+  }
+
+  const rawTotpPolicy = map.get('totpPolicy');
+  const totpPolicy: TotpPolicy =
+    rawTotpPolicy && VALID_TOTP_POLICIES.includes(rawTotpPolicy as TotpPolicy)
+      ? (rawTotpPolicy as TotpPolicy)
+      : DEFAULT_APP_SETTINGS.totpPolicy;
+
+  const rawProvider = map.get('urlShortenerProviderDefault');
+  const urlShortenerProviderDefault: 'yourls' | 'portable' =
+    rawProvider === 'portable' ? 'portable' : 'yourls';
+
+  return {
+    portalName: map.get('portalName')?.trim() || DEFAULT_APP_SETTINGS.portalName,
+    portalSubtitle: map.get('portalSubtitle') ?? DEFAULT_APP_SETTINGS.portalSubtitle,
+    maintenanceNotice: map.get('maintenanceNotice') ?? DEFAULT_APP_SETTINGS.maintenanceNotice,
+    allowRegistration: parseBoolSetting(
+      map.get('allowRegistration'),
+      DEFAULT_APP_SETTINGS.allowRegistration
+    ),
+    enforceMxValidation: parseBoolSetting(
+      map.get('enforceMxValidation'),
+      DEFAULT_APP_SETTINGS.enforceMxValidation
+    ),
+    requirePreApprovedEmails: parseBoolSetting(
+      map.get('requirePreApprovedEmails'),
+      DEFAULT_APP_SETTINGS.requirePreApprovedEmails
+    ),
+    preApprovedEmails,
+    totpPolicy,
+    defaultCompany: map.get('defaultCompany')?.trim() || DEFAULT_APP_SETTINGS.defaultCompany,
+    defaultWebsite: map.get('defaultWebsite')?.trim() || DEFAULT_APP_SETTINGS.defaultWebsite,
+    urlShortenerProviderDefault,
+    updatedAt: latestUpdatedAt || undefined,
+    updatedBy: latestUpdatedBy || undefined,
+  };
+}
+
+export async function getPublicAppConfig(
+  db: SqlDatabase,
+  options?: { yourlsConfigured?: boolean }
+): Promise<PublicAppConfig> {
+  const settings = await getAppSettings(db);
+  return {
+    portalName: settings.portalName,
+    portalSubtitle: settings.portalSubtitle,
+    maintenanceNotice: settings.maintenanceNotice,
+    allowRegistration: settings.allowRegistration,
+    requirePreApprovedEmails: settings.requirePreApprovedEmails,
+    totpPolicy: settings.totpPolicy,
+    requiredEmailDomain: REQUIRED_EMAIL_DOMAIN,
+    defaultCompany: settings.defaultCompany,
+    defaultWebsite: settings.defaultWebsite,
+    urlShortenerProviderDefault: settings.urlShortenerProviderDefault,
+    yourlsConfigured: options?.yourlsConfigured,
+  };
+}
+
+export async function updateAppSettings(
+  db: SqlDatabase,
+  actor: AuthUserRecord,
+  patch: Partial<AppSettings>
+): Promise<AppSettings> {
+  if (!isAdminRole(actor.role)) {
+    throw new ForbiddenError('Administrator access is required to update application settings.');
+  }
+
+  const current = await getAppSettings(db);
+  const next: AppSettings = { ...current };
+
+  if (typeof patch.portalName === 'string') {
+    const cleaned = patch.portalName.trim().slice(0, 80);
+    if (cleaned.length < 2) {
+      throw new ValidationError('Portal name must be at least 2 characters.');
+    }
+    next.portalName = cleaned;
+  }
+
+  if (typeof patch.portalSubtitle === 'string') {
+    next.portalSubtitle = patch.portalSubtitle.trim().slice(0, 140);
+  }
+
+  if (typeof patch.maintenanceNotice === 'string') {
+    next.maintenanceNotice = patch.maintenanceNotice.trim().slice(0, 300);
+  }
+
+  if (typeof patch.allowRegistration === 'boolean') {
+    next.allowRegistration = patch.allowRegistration;
+  }
+
+  if (typeof patch.enforceMxValidation === 'boolean') {
+    next.enforceMxValidation = patch.enforceMxValidation;
+  }
+
+  if (typeof patch.requirePreApprovedEmails === 'boolean') {
+    next.requirePreApprovedEmails = patch.requirePreApprovedEmails;
+  }
+
+  if (Array.isArray(patch.preApprovedEmails)) {
+    const validList: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of patch.preApprovedEmails) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed) continue;
+      const check = validateCorporateEmail(trimmed);
+      if (!check.valid) {
+        throw new ValidationError(
+          `Pre-approved list entry "${trimmed}" is invalid: ${check.reason || 'must be @uratex.com.ph'}`
+        );
+      }
+      if (!seen.has(check.email)) {
+        seen.add(check.email);
+        validList.push(check.email);
+      }
+      if (validList.length >= 500) break;
+    }
+    next.preApprovedEmails = validList;
+  }
+
+  if (typeof patch.totpPolicy === 'string') {
+    if (!VALID_TOTP_POLICIES.includes(patch.totpPolicy)) {
+      throw new ValidationError('Invalid 2FA policy selection.');
+    }
+    next.totpPolicy = patch.totpPolicy;
+  }
+
+  if (typeof patch.defaultCompany === 'string') {
+    const cleaned = patch.defaultCompany.trim().slice(0, 160);
+    if (!cleaned) {
+      throw new ValidationError('Default company name cannot be empty.');
+    }
+    next.defaultCompany = cleaned;
+  }
+
+  if (typeof patch.defaultWebsite === 'string') {
+    const safeUrl = validateDestinationUrl(patch.defaultWebsite);
+    if (!safeUrl) {
+      throw new ValidationError('Default website must be a valid http:// or https:// URL.');
+    }
+    next.defaultWebsite = safeUrl;
+  }
+
+  if (typeof patch.urlShortenerProviderDefault === 'string') {
+    if (
+      patch.urlShortenerProviderDefault !== 'yourls' &&
+      patch.urlShortenerProviderDefault !== 'portable'
+    ) {
+      throw new ValidationError('Invalid URL shortener default provider.');
+    }
+    next.urlShortenerProviderDefault = patch.urlShortenerProviderDefault;
+  }
+
+  const now = new Date().toISOString();
+  const actorLabel = actor.email || actor.username;
+  const entries: Array<[string, string]> = [
+    ['portalName', next.portalName],
+    ['portalSubtitle', next.portalSubtitle],
+    ['maintenanceNotice', next.maintenanceNotice],
+    ['allowRegistration', String(next.allowRegistration)],
+    ['enforceMxValidation', String(next.enforceMxValidation)],
+    ['requirePreApprovedEmails', String(next.requirePreApprovedEmails)],
+    ['preApprovedEmails', JSON.stringify(next.preApprovedEmails)],
+    ['totpPolicy', next.totpPolicy],
+    ['defaultCompany', next.defaultCompany],
+    ['defaultWebsite', next.defaultWebsite],
+    ['urlShortenerProviderDefault', next.urlShortenerProviderDefault],
+  ];
+
+  for (const [key, value] of entries) {
+    await db
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_by, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`
+      )
+      .bind(key, value, actorLabel, now)
+      .run();
+  }
+
+  return {
+    ...next,
+    updatedAt: now,
+    updatedBy: actorLabel,
+  };
+}
+
+function toAdminUserSummary(row: Record<string, unknown>): AdminUserSummary {
+  const email = String(row.email || '').trim().toLowerCase();
+  const role = normalizeRole(row.role, email);
+  return {
+    uid: String(row.uid),
+    username: String(row.username || ''),
+    email,
+    displayName: String(row.displayName || row.username || ''),
+    role,
+    totpEnabled: Boolean(Number(row.totpEnabled ?? 0)),
+    createdAt: String(row.createdAt || ''),
+    lastLoginAt: String(row.lastLoginAt || ''),
+    isSuperAdminProtected: email === SUPER_ADMIN_EMAIL,
+  };
+}
+
+export async function listAdminUsers(
+  db: SqlDatabase,
+  actor: AuthUserRecord
+): Promise<AdminUserSummary[]> {
+  if (!isAdminRole(actor.role)) {
+    throw new ForbiddenError('Administrator access is required to view workspace users.');
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT id AS uid, username, email, display_name AS displayName, role,
+              totp_enabled AS totpEnabled, created_at AS createdAt, last_login_at AS lastLoginAt
+       FROM users
+       ORDER BY
+         CASE role
+           WHEN 'super_admin' THEN 1
+           WHEN 'admin' THEN 2
+           WHEN 'manager' THEN 3
+           ELSE 4
+         END ASC,
+         created_at DESC`
+    )
+    .all<Record<string, unknown>>();
+
+  return (res.results || []).map(toAdminUserSummary);
+}
+
+export async function updateUserRole(
+  db: SqlDatabase,
+  actor: AuthUserRecord,
+  targetUid: string,
+  nextRoleRaw: unknown
+): Promise<AdminUserSummary> {
+  if (!isAdminRole(actor.role)) {
+    throw new ForbiddenError('Administrator access is required to change user roles.');
+  }
+
+  if (typeof nextRoleRaw !== 'string' || !VALID_ROLES.includes(nextRoleRaw as UserRole)) {
+    throw new ValidationError('Invalid user role selected.');
+  }
+  const nextRole = nextRoleRaw as UserRole;
+
+  const target = await db
+    .prepare(
+      `SELECT id AS uid, username, email, display_name AS displayName, role,
+              totp_enabled AS totpEnabled, created_at AS createdAt, last_login_at AS lastLoginAt
+       FROM users WHERE id = ? LIMIT 1`
+    )
+    .bind(targetUid)
+    .first<Record<string, unknown>>();
+
+  if (!target) {
+    throw new ValidationError('Target user account was not found.');
+  }
+
+  const targetEmail = String(target.email || '').trim().toLowerCase();
+  const currentRole = normalizeRole(target.role, targetEmail);
+
+  if (targetEmail === SUPER_ADMIN_EMAIL && nextRole !== 'super_admin') {
+    throw new ForbiddenError(
+      `The primary Super Admin account (${SUPER_ADMIN_EMAIL}) cannot be demoted.`
+    );
+  }
+
+  if (actor.role !== 'super_admin') {
+    if (
+      nextRole === 'super_admin' ||
+      nextRole === 'admin' ||
+      currentRole === 'super_admin' ||
+      currentRole === 'admin'
+    ) {
+      throw new ForbiddenError(
+        'Only a Super Admin can assign or modify Admin and Super Admin user levels.'
+      );
+    }
+  }
+
+  const now = new Date().toISOString();
+  await db
+    .prepare(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`)
+    .bind(nextRole, now, targetUid)
+    .run();
+
+  return toAdminUserSummary({ ...target, role: nextRole });
+}
+
+export async function adminResetUserTotp(
+  db: SqlDatabase,
+  actor: AuthUserRecord,
+  targetUid: string
+): Promise<AdminUserSummary> {
+  if (!isAdminRole(actor.role)) {
+    throw new ForbiddenError('Administrator access is required to reset user 2FA.');
+  }
+
+  const target = await db
+    .prepare(
+      `SELECT id AS uid, username, email, display_name AS displayName, role,
+              totp_enabled AS totpEnabled, created_at AS createdAt, last_login_at AS lastLoginAt
+       FROM users WHERE id = ? LIMIT 1`
+    )
+    .bind(targetUid)
+    .first<Record<string, unknown>>();
+
+  if (!target) {
+    throw new ValidationError('Target user account was not found.');
+  }
+
+  const targetEmail = String(target.email || '').trim().toLowerCase();
+  const targetRole = normalizeRole(target.role, targetEmail);
+
+  if (
+    (targetRole === 'super_admin' || targetRole === 'admin') &&
+    actor.role !== 'super_admin' &&
+    actor.uid !== targetUid
+  ) {
+    throw new ForbiddenError('Only a Super Admin can reset 2FA for another administrator.');
+  }
+
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE users
+       SET totp_enabled = 0,
+           totp_secret = '',
+           totp_pending_secret = '',
+           totp_last_used_step = -1,
+           totp_backup_codes_json = '[]',
+           updated_at = ?
+       WHERE id = ?`
+    )
+    .bind(now, targetUid)
+    .run();
+
+  return toAdminUserSummary({ ...target, totpEnabled: 0 });
 }

@@ -15,14 +15,15 @@ import {
   LogOut,
   UserCircle2,
   CreditCard,
+  Settings,
 } from 'lucide-react';
-import { ToolId } from '../types/suite';
+import { ToolId, UserRole } from '../types/suite';
 import { UratexBrandMark } from './UratexBrandMark';
 
 interface NavItem {
   id: ToolId;
   label: string;
-  section: 'workspace' | 'tools';
+  section: 'workspace' | 'tools' | 'administration';
   icon: React.ComponentType<{ className?: string }>;
 }
 
@@ -34,6 +35,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'shortener', label: 'URL Shortener', section: 'tools', icon: Link2 },
   { id: 'signature', label: 'Email Signature', section: 'tools', icon: Mail },
   { id: 'logos', label: 'Uratex Logo Kit', section: 'tools', icon: ImageDown },
+  { id: 'admin', label: 'Admin Settings', section: 'administration', icon: Settings },
 ];
 
 const TOOL_TITLES: Record<ToolId, string> = {
@@ -44,12 +46,21 @@ const TOOL_TITLES: Record<ToolId, string> = {
   shortener: 'URL Shortener',
   signature: 'Email Signature Generator',
   logos: 'Uratex Logo Downloader',
+  admin: 'Admin Settings & Access Control',
+};
+
+const ROLE_DISPLAY: Record<UserRole, string> = {
+  super_admin: 'Super Admin',
+  admin: 'Admin',
+  manager: 'Manager',
+  employee: 'Employee',
 };
 
 interface AdminLayoutUser {
   displayName: string | null;
   email: string | null;
   photoURL: string | null;
+  role?: UserRole;
 }
 
 interface AdminLayoutProps {
@@ -58,6 +69,7 @@ interface AdminLayoutProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   user?: AdminLayoutUser | null;
+  portalName?: string;
   onSignOut?: () => void;
   children: React.ReactNode;
 }
@@ -68,6 +80,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
   theme,
   onToggleTheme,
   user,
+  portalName = 'UratexHub',
   onSignOut,
   children,
 }) => {
@@ -79,8 +92,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     setMobileMenuOpen(false);
   };
 
+  const isAdmin = user?.role === 'super_admin' || user?.role === 'admin';
   const workspaceNav = NAV_ITEMS.filter((n) => n.section === 'workspace');
   const toolsNav = NAV_ITEMS.filter((n) => n.section === 'tools');
+  const adminNav = isAdmin ? NAV_ITEMS.filter((n) => n.section === 'administration') : [];
 
   return (
     <div className="min-h-screen flex bg-[#f4f6f9] text-[#212529] dark:bg-[#0d1117] dark:text-slate-100">
@@ -110,7 +125,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
             <UratexBrandMark className="w-8 h-8 shrink-0" />
             {!sidebarCollapsed && (
               <span className="font-display font-semibold text-[16px] tracking-tight text-white whitespace-nowrap truncate">
-                UratexHub
+                {portalName}
               </span>
             )}
           </button>
@@ -190,6 +205,40 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
               })}
             </ul>
           </div>
+
+          {/* Admin-Only Section */}
+          {adminNav.length > 0 && (
+            <div>
+              {!sidebarCollapsed && (
+                <div className="px-3 mb-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                  Administration
+                </div>
+              )}
+              <ul className="space-y-1">
+                {adminNav.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTool === item.id;
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => handleNavClick(item.id)}
+                        title={sidebarCollapsed ? item.label : undefined}
+                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-[14px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+                          isActive
+                            ? 'bg-[#0054A6] text-white shadow-sm'
+                            : 'text-slate-300 hover:bg-white/8 hover:text-white'
+                        } ${sidebarCollapsed ? 'justify-center px-2' : ''}`}
+                      >
+                        <Icon className="w-[18px] h-[18px] shrink-0" />
+                        {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
         </nav>
 
         {/* Sidebar Footer User / Info */}
@@ -217,6 +266,13 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
                     <div className="text-[11px] text-slate-400 truncate">
                       {user.email}
                     </div>
+                    {user.role && (
+                      <div className="mt-1">
+                        <span className="inline-block px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide rounded bg-white/10 text-slate-200">
+                          {ROLE_DISPLAY[user.role]}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
                 {onSignOut && (
@@ -299,7 +355,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
                 onClick={() => onSelectTool('overview')}
                 className="text-slate-500 hover:text-[#0054A6] dark:text-slate-400 dark:hover:text-blue-400 font-medium whitespace-nowrap transition-colors"
               >
-                UratexHub
+                {portalName}
               </button>
               <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
               <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
